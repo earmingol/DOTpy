@@ -330,6 +330,7 @@ def _validate_reference_input(
     max_input_genes: int,
     warn_mt: bool,
     check_counts: bool,
+    check_nonnegative: bool,
 ) -> None:
     """
     Validate that adata is ready for reference aggregation.
@@ -352,10 +353,12 @@ def _validate_reference_input(
 
     X = adata.X
     data = X.data if issparse(X) else np.asarray(X).ravel()
-    if data.size and (data < 0).any():
+    if check_nonnegative and data.size and (data < 0).any():
         raise ValueError(
             "adata.X contains negative values. setup_reference() expects raw "
-            "(non-negative) counts, not scaled/z-scored data."
+            "(non-negative) counts, not scaled/z-scored data. If this is "
+            "expected (e.g. scaled spatial proteomics data), set "
+            "check_nonnegative=False. "
         )
     if check_counts and data.size and not np.allclose(data, np.round(data)):
         raise ValueError(
@@ -402,6 +405,7 @@ def setup_reference(
     random_state: int = 42,
     warn_mt: bool = True,
     check_counts: bool = True,
+    check_nonnegative: bool = True,
     verbose: bool = False,
 ) -> Dict:
     """
@@ -432,12 +436,21 @@ def setup_reference(
     random_state : int
         Random seed for reproducibility.
     warn_mt : bool
-        Warn (with per-prefix gene counts) if MT-/HLA-/RPL-prefixed genes are 
+        Warn (with per-prefix gene counts) if MT-/HLA-/RPL-prefixed genes are
         present in the AnnData. They are not removed automatically.
     check_counts : bool
-        Check that adata.X looks like raw (integer-valued) counts. Non-negativity
-        is always enforced regardless; set this False to allow non-integer
-        values, e.g. for background-corrected data.
+        Check that adata.X looks like raw (integer-valued) counts; set this
+        False to allow non-integer values, e.g. for background-corrected data.
+    check_nonnegative : bool
+        Check that adata.X has no negative values; set this False for
+        inherently scaled/centered data, e.g. spatial proteomics. Note this
+        only lifts the input check -- it does not change the sub-clustering
+        gene-selection or DE-ranking math (_select_kmeans_genes,
+        _get_de_genes_r_style), which compute log-fold-changes and assume
+        non-negative values. With negative input those can silently produce
+        NaNs (via log of a non-positive ratio) rather than raising, so treat
+        this as a known limitation, not a validated code path, until that
+        math is revisited.
     verbose : bool
         Print progress messages.
 
@@ -458,6 +471,7 @@ def setup_reference(
         max_input_genes=max_input_genes,
         warn_mt=warn_mt,
         check_counts=check_counts,
+        check_nonnegative=check_nonnegative,
     )
 
     X = adata.X
