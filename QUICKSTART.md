@@ -77,6 +77,14 @@ from dotpy import setup_reference, setup_spatial, DOT, plot_spatial_weights
 ref_adata = sc.read_h5ad('your_reference.h5ad')
 spatial_adata = sc.read_h5ad('your_spatial.h5ad')
 
+# setup_reference() expects pre-filtered (positive) raw counts
+# QC, MT/HLA/RPL removal, and HVG selection are standard scanpy steps left to you.
+sc.pp.filter_cells(ref_adata, min_counts=1)
+sc.pp.filter_genes(ref_adata, min_cells=1)
+sc.pp.highly_variable_genes(adata, batch_key='sample')
+
+adata = adata[:, adata.var['highly_variable_intersection']]
+
 # 2. Process data
 print("Processing reference...")
 ref_processed = setup_reference(
@@ -143,17 +151,26 @@ print("Results saved!")
 
 ### Reference Processing
 
+`setup_reference()` only does sub-clustering + DE gene selection -- it expects
+`adata` to already be QC-filtered (no empty cells/genes) with raw (positive) counts in
+`.X`. It validates this instead of fixing it for you: it raises on empty
+cells/genes, negative values, or non-integer counts (unless `check_counts=False`,
+e.g. for background-corrected data), and on more than `max_input_genes` genes.
+MT-/HLA-/RPL-prefixed genes are never removed automatically -- if present,
+you'll get a warning with per-prefix counts (silence with `warn_mt=False`).
+
 ```python
 ref_processed = setup_reference(
     adata,
     cell_type_key='cell_type',  # Column with cell type labels
     subcluster_size=10,         # Max subclusters per cell type (higher = more granular)
-    max_genes=5000,             # Number of genes to use (higher = more info, slower)
-    remove_mt=True,             # Remove mitochondrial genes
+    max_genes=5000,             # Genes to keep in the final DE panel
+    max_input_genes=5000,       # Genes adata is allowed to have on input (independent of max_genes)
     th_inner_logfold=0.75,      # Log-fold threshold for gene selection in subclustering
     random_state=42,            # Random seed for reproducibility
-    verbose=True,               # Print progress
-    copy=True                   # Copy adata before processing
+    warn_mt=True,               # Warn (don't remove) if MT/HLA/RPL genes are present
+    check_counts=True,          # Verify adata.X looks like raw counts
+    verbose=True                # Print progress
 )
 ```
 
@@ -161,6 +178,10 @@ ref_processed = setup_reference(
 - Increase `subcluster_size` for more heterogeneous cell types
 - Increase `max_genes` if you have many similar cell types
 - Adjust `th_inner_logfold` to control gene selection stringency
+- Raise `max_input_genes` if your reference has more genes than the default
+  5000 and you'd rather not (re-)run your own HVG selection first
+- Set `check_counts=False` if your counts aren't strictly integer (e.g.
+  ambient-RNA/background-corrected data)
 
 ### Spatial Processing
 

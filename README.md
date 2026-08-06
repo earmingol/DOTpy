@@ -47,6 +47,13 @@ from dotpy import DOT, setup_reference, setup_spatial, plot_spatial_weights
 ref_adata = sc.read_h5ad('reference.h5ad')
 spatial_adata = sc.read_h5ad('spatial.h5ad')
 
+# setup_reference() expects pre-filtered raw (positive) counts
+# QC, MT/HLA/RPL removal, and HVG selection are standard scanpy steps left to you.
+sc.pp.filter_cells(ref_adata, min_counts=1)
+sc.pp.filter_genes(ref_adata, min_cells=1)
+sc.pp.highly_variable_genes(adata, batch_key='sample')
+adata = adata[:,adata.var['highly_variable_intersection']]
+
 # Process reference and spatial data
 ref_processed = setup_reference(
     ref_adata,
@@ -284,14 +291,17 @@ The optimization is performed using the Frank-Wolfe algorithm, which efficiently
 
 ```python
 # Setup reference with custom parameters
+# (ref_adata must already be QC-filtered, subset to highly variable genes, with raw counts in .X)
 ref_processed = setup_reference(
     ref_adata,
     cell_type_key='cell_type',
     subcluster_size=15,      # More subclusters per cell type
-    max_genes=10000,         # Use more genes
-    remove_mt=True,          # Remove mitochondrial genes
+    max_genes=5000,         # Genes to keep in the final DE panel
+    max_input_genes=5000,   # Genes ref_adata is allowed to have on input
     th_inner_logfold=0.75,   # Log-fold threshold for gene selection
     random_state=42,         # For reproducibility
+    warn_mt=True,            # Warn (don't remove) if MT/HLA/RPL genes are present
+    check_counts=True,       # Verify adata.X looks like raw counts
     verbose=True
 )
 

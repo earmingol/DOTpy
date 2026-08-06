@@ -4,6 +4,8 @@ Preprocessing utilities for DOT algorithm - R-compatible version
 Memory-efficient implementation with sparse matrix support.
 """
 
+import warnings
+
 import numpy as np
 from typing import Optional, Dict
 from anndata import AnnData
@@ -11,7 +13,6 @@ from scipy.sparse import issparse, csr_matrix, vstack
 from sklearn.cluster import KMeans, MiniBatchKMeans
 from sklearn.preprocessing import normalize as sk_normalize
 from sklearn.neighbors import NearestNeighbors
-import scanpy as sc
 
 
 def _select_kmeans_genes(
@@ -303,40 +304,134 @@ def _aggregate_reference(
     }
 
 
+def _validate_reference_input(
+    adata: AnnData,
+    cell_type_key: str,
+    max_input_genes: int,
+    warn_mt: bool,
+    check_counts: bool,
+) -> None:
+    """
+    Validate that adata is ready for reference aggregation.
+
+    Unlike the rest of setup_reference(), this never silently modifies adata --
+    QC filtering, MT/HLA/RPL removal, and HVG selection are left to the caller
+    (e.g. via standard scanpy calls) before this function is invoked.
+    """
+    if cell_type_key not in adata.obs.columns:
+        raise ValueError(
+            f"cell_type_key '{cell_type_key}' not found in adata.obs. "
+            f"Available columns: {list(adata.obs.columns)}"
+        )
+    if adata.obs[cell_type_key].isna().any():
+        n_na = int(adata.obs[cell_type_key].isna().sum())
+        raise ValueError(
+            f"cell_type_key '{cell_type_key}' has {n_na} missing (NaN) value(s). "
+            "Remove or annotate these cells before calling setup_reference()."
+        )
+
+    X = adata.X
+    data = X.data if issparse(X) else np.asarray(X).ravel()
+    if data.size and (data < 0).any():
+        raise ValueError(
+            "adata.X contains negative values. setup_reference() expects raw "
+            "(non-negative) counts, not scaled/z-scored data."
+        )
+    if check_counts and data.size and not np.allclose(data, np.round(data)):
+        raise ValueError(
+            "adata.X does not look like raw counts (non-integer values found). "
+            "setup_reference() expects raw counts by default. If this is expected "
+            "(e.g. background-corrected data), pass check_counts=False."
+        )
+
+    empty_cells = int((np.asarray(X.sum(axis=1)).ravel() == 0).sum())
+    if empty_cells > 0:
+        raise ValueError(
+            f"{empty_cells} cell(s) have zero total counts. Run "
+            "sc.pp.filter_cells(adata, min_counts=1) (or similar) before calling "
+            "setup_reference()."
+        )
+    empty_genes = int((np.asarray(X.sum(axis=0)).ravel() == 0).sum())
+    if empty_genes > 0:
+        raise ValueError(
+            f"{empty_genes} gene(s) have zero total counts across all cells. Run "
+            "sc.pp.filter_genes(adata, min_cells=1) (or similar) before calling "
+            "setup_reference()."
+        )
+
+    if warn_mt:
+        var_names = adata.var_names
+        n_mt = int(var_names.str.startswith('MT-').sum())
+        n_hla = int(var_names.str.startswith('HLA-').sum())
+        n_rpl = int(var_names.str.startswith('RPL').sum())
+        if n_mt or n_hla or n_rpl:
+            warnings.warn(
+                f"Reference contains {n_mt} MT-, {n_hla} HLA-, {n_rpl} RPL-prefixed "
+                f"gene(s) out of {adata.shape[1]} total. They are not removed "
+                "automatically -- filter them yourself first if they might bias "
+                "sub-clustering (pass warn_mt=False to silence this message).",
+                UserWarning,
+                stacklevel=3,
+            )
+
+    if adata.shape[1] > max_input_genes:
+        raise ValueError(
+            f"adata has {adata.shape[1]} genes, exceeding max_input_genes="
+            f"{max_input_genes}. Sub-clustering and DE-gene ranking do not scale "
+            "well past this many input genes -- subset genes yourself first (e.g. "
+            "sc.pp.highly_variable_genes) or raise max_input_genes if you accept "
+            "the extra compute cost."
+        )
+
+
 def setup_reference(
     adata: AnnData,
     cell_type_key: str,
     subcluster_size: int = 10,
     max_genes: int = 5000,
-    remove_mt: bool = True,
+    max_input_genes: int = 5000,
     th_inner_logfold: float = 0.75,
     random_state: int = 42,
+    warn_mt: bool = True,
+    check_counts: bool = True,
     verbose: bool = False,
-    copy: bool = True
 ) -> Dict:
     """
-    Process reference single-cell RNA-seq data for DOT (R-compatible version).
+    Aggregate and sub-cluster a reference single-cell RNA-seq dataset for DOT
+    (R-compatible algorithm).
+
+    This does not run QC filtering, MT/HLA/RPL removal, or HVG selection --
+    those are standard scanpy steps left to the caller. adata is expected to
+    already be filtered (no empty cells/genes), with raw counts in .X.
 
     Parameters
     ----------
     adata : AnnData
-        Reference single-cell data with raw counts in .X
+        Reference single-cell data, pre-filtered, with raw (positive) counts in .X.
     cell_type_key : str
-        Key in adata.obs containing cell type annotations
+        Key in adata.obs containing cell type annotations.
     subcluster_size : int
-        Maximum number of sub-clusters per cell type
+        Maximum number of sub-clusters per cell type.
     max_genes : int
-        Maximum number of genes to use
-    remove_mt : bool
-        Whether to remove mitochondrial / ribosomal genes
+        Maximum number of DE genes to keep in the output.
+    max_input_genes : int
+        Maximum number of genes adata is allowed to have on input; raises if
+        exceeded, since sub-clustering/DE-ranking cost grows with gene count.
+        Independent of max_genes -- run your own HVG selection first if you
+        need to go above this.
     th_inner_logfold : float
-        Log-fold threshold for gene selection in sub-clustering
+        Log-fold threshold for gene selection in sub-clustering.
     random_state : int
-        Random seed for reproducibility
+        Random seed for reproducibility.
+    warn_mt : bool
+        Warn (with per-prefix gene counts) if MT-/HLA-/RPL-prefixed genes are
+        present. They are never removed automatically.
+    check_counts : bool
+        Check that adata.X looks like raw (integer-valued) counts. Non-negativity
+        is always enforced regardless; set this False to allow non-integer
+        values, e.g. for background-corrected data.
     verbose : bool
-        Print progress messages
-    copy : bool
-        Whether to copy adata before processing
+        Print progress messages.
 
     Returns
     -------
@@ -349,49 +444,19 @@ def setup_reference(
         print("=" * 60)
         print(f"Input shape: {adata.shape}")
 
-    if copy:
-        adata = adata.copy()
-
-    if verbose:
-        print("\nRunning basic QC...")
-    sc.pp.filter_cells(adata, min_counts=1)
-    sc.pp.filter_genes(adata, min_cells=1)
-
-    if remove_mt:
-        mt_mask = adata.var_names.str.startswith(('MT-', 'HLA-', 'RPL'))
-        n_mt = mt_mask.sum()
-        if n_mt > 0:
-            adata = adata[:, ~mt_mask].copy()
-            if verbose:
-                print(f"Removed {n_mt} MT/HLA/RPL genes")
+    _validate_reference_input(
+        adata,
+        cell_type_key=cell_type_key,
+        max_input_genes=max_input_genes,
+        warn_mt=warn_mt,
+        check_counts=check_counts,
+    )
 
     X = adata.X
     annotations = adata.obs[cell_type_key].values.astype(str)
     genes = adata.var_names.values
 
-    vg_genes = max(5000, max_genes)
-    if adata.shape[1] > vg_genes:
-        if verbose:
-            print(f"\nSelecting {vg_genes} highly variable genes...")
-
-        adata_hvg = adata.copy()
-        adata_hvg.layers['counts'] = adata.X.copy()
-
-        sc.pp.highly_variable_genes(
-            adata_hvg,
-            n_top_genes=vg_genes,
-            flavor='seurat_v3',
-            layer='counts',
-            subset=False
-        )
-
-        hvg_genes = adata_hvg.var_names[adata_hvg.var['highly_variable']].tolist()
-        adata = adata[:, hvg_genes].copy()
-        X = adata.X
-        genes = adata.var_names.values
-
     if verbose:
-        print(f"\nAfter filtering: {X.shape}")
         print("\nAggregating and sub-clustering cell types...")
 
     ref_agg = _aggregate_reference(
