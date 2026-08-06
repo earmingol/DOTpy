@@ -313,7 +313,7 @@ spatial_processed = setup_spatial(
     th_gene_low=0.01,        # Minimum gene expression frequency
     th_gene_high=0.99,       # Maximum gene expression frequency
     radius='auto',           # Or specify numeric value
-    remove_mt=True,          # Remove mitochondrial genes
+    warn_mt=True,            # Warn if MT/HLA/RPL genes are present
     verbose=True
 )
 

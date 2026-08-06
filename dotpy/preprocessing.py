@@ -304,6 +304,26 @@ def _aggregate_reference(
     }
 
 
+def _warn_mt_genes(adata: AnnData, context: str) -> None:
+    """
+    Warn (with per-prefix gene counts) if and how many MT-/HLA-/RPL-prefixed genes are
+    present in the AnnData. These genes are not removed automatically.
+    """
+    var_names = adata.var_names
+    n_mt = int(var_names.str.startswith('MT-').sum())
+    n_hla = int(var_names.str.startswith('HLA-').sum())
+    n_rpl = int(var_names.str.startswith('RPL').sum())
+    if n_mt or n_hla or n_rpl:
+        warnings.warn(
+            f"Data contains {n_mt} MT-, {n_hla} HLA-, {n_rpl} RPL-prefixed "
+            f"gene(s) out of {adata.shape[1]} total. They are not removed "
+            f"automatically -- filter them yourself first if they might bias "
+            f"{context} (pass warn_mt=False to silence this message).",
+            UserWarning,
+            stacklevel=4,
+        )
+
+
 def _validate_reference_input(
     adata: AnnData,
     cell_type_key: str,
@@ -360,19 +380,7 @@ def _validate_reference_input(
         )
 
     if warn_mt:
-        var_names = adata.var_names
-        n_mt = int(var_names.str.startswith('MT-').sum())
-        n_hla = int(var_names.str.startswith('HLA-').sum())
-        n_rpl = int(var_names.str.startswith('RPL').sum())
-        if n_mt or n_hla or n_rpl:
-            warnings.warn(
-                f"Reference contains {n_mt} MT-, {n_hla} HLA-, {n_rpl} RPL-prefixed "
-                f"gene(s) out of {adata.shape[1]} total. They are not removed "
-                "automatically -- filter them yourself first if they might bias "
-                "sub-clustering (pass warn_mt=False to silence this message).",
-                UserWarning,
-                stacklevel=3,
-            )
+        _warn_mt_genes(adata, context="sub-clustering")
 
     if adata.shape[1] > max_input_genes:
         raise ValueError(
@@ -424,8 +432,8 @@ def setup_reference(
     random_state : int
         Random seed for reproducibility.
     warn_mt : bool
-        Warn (with per-prefix gene counts) if MT-/HLA-/RPL-prefixed genes are
-        present. They are never removed automatically.
+        Warn (with per-prefix gene counts) if MT-/HLA-/RPL-prefixed genes are 
+        present in the AnnData. They are not removed automatically.
     check_counts : bool
         Check that adata.X looks like raw (integer-valued) counts. Non-negativity
         is always enforced regardless; set this False to allow non-integer
@@ -502,6 +510,18 @@ def setup_reference(
     return result
 
 
+def _validate_spatial_input(
+    adata: AnnData,
+    warn_mt: bool,
+) -> None:
+    """
+    Validate/warn on spatial input before processing. Mirrors
+    _validate_reference_input()
+    """
+    if warn_mt:
+        _warn_mt_genes(adata, context="the spatial similarity computation")
+
+
 def setup_spatial(
     adata: AnnData,
     spatial_key: str = 'spatial',
@@ -509,7 +529,7 @@ def setup_spatial(
     th_nonspatial: float = 0.0,
     th_gene_low: float = 0.01,
     th_gene_high: float = 0.99,
-    remove_mt: bool = True,
+    warn_mt: bool = True,
     radius: str = 'auto',
     verbose: bool = False,
     copy: bool = True
@@ -531,8 +551,9 @@ def setup_spatial(
         Minimum fraction of spots a gene must be expressed in
     th_gene_high : float
         Maximum fraction of spots a gene can be expressed in
-    remove_mt : bool
-        Remove MT/RPL genes
+    warn_mt : bool
+        Warn (with per-prefix gene counts) if MT-/HLA-/RPL-prefixed genes are
+        present in the AnnData. They are not removed automatically.
     radius : str or float
         Spatial radius ('auto' or numeric value)
     verbose : bool
@@ -557,14 +578,7 @@ def setup_spatial(
     if verbose:
         print(f"Processing spatial data: {adata.shape}")
 
-    # Remove MT genes
-    if remove_mt:
-        mt_mask = adata.var_names.str.startswith(('MT-', 'HLA-', 'RPL'))
-        n_mt = mt_mask.sum()
-        if n_mt > 0:
-            adata = adata[:, ~mt_mask].copy()
-            if verbose:
-                print(f"Removed {n_mt} MT/HLA/RPL genes")
+    _validate_spatial_input(adata, warn_mt=warn_mt)
 
     # Gene frequency filter
     if th_gene_high < 1 or th_gene_low > 0:
