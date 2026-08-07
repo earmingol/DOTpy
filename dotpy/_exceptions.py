@@ -28,6 +28,11 @@ def find_stack_level() -> int:
 
 def _is_in_package(frame) -> bool:
     try:
-        return Path(frame.f_code.co_filename).resolve().is_relative_to(_PKG_DIR)
-    except (OSError, ValueError):
+        path = Path(frame.f_code.co_filename).resolve()
+    except OSError:
         return False
+    try:
+        path.relative_to(_PKG_DIR)
+    except ValueError:
+        return False
+    return True
