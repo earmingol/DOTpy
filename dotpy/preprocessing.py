@@ -320,7 +320,7 @@ def _warn_mt_genes(adata: AnnData, context: str) -> None:
             f"automatically -- filter them yourself first if they might bias "
             f"{context} (pass warn_mt=False to silence this message).",
             UserWarning,
-            stacklevel=4,
+            stacklevel=find_stack_level(),
         )
 
 
