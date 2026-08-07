@@ -7,7 +7,8 @@ Memory-efficient implementation with sparse matrix support.
 import warnings
 
 import numpy as np
-from typing import Optional, Dict
+import pandas as pd
+from typing import List, Optional, Dict
 from anndata import AnnData
 from scipy.sparse import issparse, csr_matrix, vstack
 from sklearn.cluster import KMeans, MiniBatchKMeans
@@ -15,6 +16,86 @@ from sklearn.preprocessing import normalize as sk_normalize
 from sklearn.neighbors import NearestNeighbors
 
 from ._exceptions import find_stack_level
+
+
+def check_subtype_consistency(
+    obs: pd.DataFrame,
+    level_keys: List[str],
+    depth: Optional[int] = None,
+) -> None:
+    """
+    Validate that a set of hierarchical cell type annotation columns forms a unique
+    nested hierarchy: each label at a finer level maps to exactly one
+    label at coarser levels.
+
+    Parameters
+    ----------
+    obs : pd.DataFrame
+        Table containing the annotation columns to check, e.g. adata.obs.
+    level_keys : list of str
+        Column names in obs, ordered from coarsest (e.g. major cell type)
+        to finest (e.g. cell state). Must have at least 2 entries.
+    depth : int, optional
+        Number of levels (counted from the coarsest) to validate; must be
+        >= 2, or None to validate every level given (default).
+
+    Raises
+    ------
+    ValueError
+        If fewer than 2 levels are given/requested, if a level_keys entry
+        is missing from obs, if a checked column contains missing (NaN)
+        values, or if a label at one level maps to more than one label at
+        the immediately coarser level.
+    """
+    if len(level_keys) < 2:
+        raise ValueError(
+            f"level_keys must have at least 2 entries to check hierarchy "
+            f"consistency, got {len(level_keys)}."
+        )
+
+    if depth is None:
+        depth = len(level_keys)
+    if not (2 <= depth <= len(level_keys)):
+        raise ValueError(
+            f"depth must be between 2 and len(level_keys)={len(level_keys)}, "
+            f"got {depth}."
+        )
+
+    checked_keys = level_keys[:depth]
+
+    missing = [key for key in checked_keys if key not in obs.columns]
+    if missing:
+        raise ValueError(
+            f"level_keys entries not found in obs.columns: {missing}. "
+            f"Available columns: {list(obs.columns)}"
+        )
+
+    for key in checked_keys:
+        if obs[key].isna().any():
+            n_na = int(obs[key].isna().sum())
+            raise ValueError(
+                f"Column '{key}' has {n_na} missing (NaN) value(s). "
+                f"check_subtype_consistency requires complete annotations "
+                f"for every level being checked."
+            )
+
+    for coarse_key, fine_key in zip(checked_keys[:-1], checked_keys[1:]):
+        n_parents = obs.groupby(fine_key, observed=True)[coarse_key].nunique()
+        offenders = n_parents[n_parents > 1]
+        if len(offenders) > 0:
+            examples = []
+            for label in offenders.index[:5]:
+                parents = sorted(
+                    obs.loc[obs[fine_key] == label, coarse_key].unique().tolist()
+                )
+                examples.append(f"  '{label}' -> {parents}")
+            more = f" (and {len(offenders) - 5} more)" if len(offenders) > 5 else ""
+            raise ValueError(
+                f"Inconsistent hierarchy between '{coarse_key}' (coarser) and "
+                f"'{fine_key}' (finer): {len(offenders)} label(s) in '{fine_key}' "
+                f"map to more than one '{coarse_key}' label{more}:\n"
+                + "\n".join(examples)
+            )
 
 
 def _select_kmeans_genes(
