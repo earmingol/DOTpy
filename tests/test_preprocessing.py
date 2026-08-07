@@ -128,24 +128,46 @@ class TestKmeansDefineSubtypes:
     def test_output_shape_and_name_format(self):
         X = _make_expression(60, 20, seed=0)
         annotations = np.array(["A"] * 30 + ["B"] * 30)
-        labels = kmeans_define_subtypes(X, annotations, subcluster_size=3, random_state=0)
-        assert labels.shape == (60,)
-        for lab in labels:
+        df = kmeans_define_subtypes(
+            X, annotations, subcluster_size=3, random_state=0,
+            annotations_key="major", subtype_key="subtype",
+        )
+        assert df.shape == (60, 2)
+        assert list(df.columns) == ["major", "subtype"]
+        assert list(df["major"]) == list(annotations)
+        for lab in df["subtype"]:
             if lab is not None:
                 assert isinstance(lab, str)
                 major, idx = lab.rsplit("_", 1)
                 assert major in ("A", "B")
                 assert idx.isdigit()
 
+    def test_custom_annotations_and_subtype_keys(self):
+        X = _make_expression(60, 20, seed=20)
+        annotations = np.array(["A"] * 30 + ["B"] * 30)
+        df = kmeans_define_subtypes(
+            X, annotations, subcluster_size=3, random_state=0,
+            annotations_key="meso", subtype_key="fine",
+        )
+        assert list(df.columns) == ["meso", "fine"]
+        assert list(df["meso"]) == list(annotations)
+
+    @pytest.mark.parametrize("key", ["major", "custom"])
+    def test_annotations_key_equals_subtype_key_raises(self, key):
+        X = _make_expression(60, 20, seed=21)
+        annotations = np.array(["A"] * 60)
+        with pytest.raises(ValueError, match="annotations_key"):
+            kmeans_define_subtypes(X, annotations, annotations_key=key, subtype_key=key, random_state=0)
+
     def test_min_frac_zero_drops_nothing(self):
         X = _make_expression(300, 20, seed=1)
         annotations = np.array(["A"] * 300)
-        labels = kmeans_define_subtypes(X, annotations, random_state=0, min_frac=0.0)
-        assert all(lab is not None for lab in labels)
+        df = kmeans_define_subtypes(X, annotations, random_state=0, min_frac=0.0, max_cells_per_type=1000)
+        assert all(lab is not None for lab in df["subtype"])
 
     def test_min_frac_default_drops_small_distinct_subgroup(self):
         # 5 cells with a clearly shifted profile (1.67% of 300, under the
-        # default min_frac=0.025) among 295 similar "background" cells.
+        # explicit min_frac=0.025) among 295 similar "background" cells.
         # Forcing K=2 makes the shifted group its own cluster, which
         # should then be dropped as noise while the background survives.
         background = _make_expression(295, 20, seed=12)
@@ -154,16 +176,20 @@ class TestKmeansDefineSubtypes:
         X = np.vstack([background, rare])
         annotations = np.array(["A"] * 300)
         with pytest.warns(UserWarning, match=r"Dropped \d+ cell"):
-            labels = kmeans_define_subtypes(X, annotations, random_state=0, k_heuristic=lambda n: 2)
-        assert sum(lab is not None for lab in labels[:295]) > 250
-        assert all(lab is None for lab in labels[295:])
+            df = kmeans_define_subtypes(
+                X, annotations, random_state=0, k_heuristic=lambda n: 2,
+                min_frac=0.025, max_cells_per_type=1000,
+            )
+        subtype = df["subtype"]
+        assert sum(lab is not None for lab in subtype[:295]) > 250
+        assert all(lab is None for lab in subtype[295:])
 
     def test_subcluster_size_caps_distinct_subtypes(self):
         # Natural K for n=1000 is ~7 (2*log(1000)-7); subcluster_size=3 must cap it.
         X = _make_expression(1000, 20, seed=2)
         annotations = np.array(["A"] * 1000)
-        labels = kmeans_define_subtypes(X, annotations, subcluster_size=3, random_state=0)
-        distinct = {lab for lab in labels if lab is not None}
+        df = kmeans_define_subtypes(X, annotations, subcluster_size=3, random_state=0)
+        distinct = {lab for lab in df["subtype"] if lab is not None}
         assert len(distinct) <= 3
 
     def test_k_heuristic_override_changes_subtype_count(self):
@@ -174,31 +200,33 @@ class TestKmeansDefineSubtypes:
         annotations = np.array(["A"] * 300)
         subcluster_size = 10
 
-        labels_default = kmeans_define_subtypes(
-            X, annotations, random_state=0, min_frac=0.0, subcluster_size=subcluster_size
+        df_default = kmeans_define_subtypes(
+            X, annotations, random_state=0, min_frac=0.0, subcluster_size=subcluster_size,
+            max_cells_per_type=1000,
         )
-        n_default = len({lab for lab in labels_default if lab is not None})
+        n_default = len({lab for lab in df_default["subtype"] if lab is not None})
         expected_n_default = min(subcluster_size, max(1, int(np.round(_default_k_heuristic(300)))))
         assert n_default == expected_n_default
 
-        labels_fixed = kmeans_define_subtypes(
-            X, annotations, random_state=0, min_frac=0.0, k_heuristic=lambda n: 6
+        df_fixed = kmeans_define_subtypes(
+            X, annotations, random_state=0, min_frac=0.0, k_heuristic=lambda n: 6,
+            max_cells_per_type=1000,
         )
-        n_fixed = len({lab for lab in labels_fixed if lab is not None})
+        n_fixed = len({lab for lab in df_fixed["subtype"] if lab is not None})
         assert n_fixed == 6
 
     def test_max_cells_per_type_caps_considered_cells(self):
         X = _make_expression(500, 20, seed=4)
         annotations = np.array(["A"] * 500)
-        labels = kmeans_define_subtypes(X, annotations, random_state=0, max_cells_per_type=50)
-        n_assigned = int(sum(lab is not None for lab in labels))
+        df = kmeans_define_subtypes(X, annotations, random_state=0, max_cells_per_type=50)
+        n_assigned = int(sum(lab is not None for lab in df["subtype"]))
         assert n_assigned <= 50
 
     def test_custom_name_sep(self):
         X = _make_expression(300, 20, seed=5)
         annotations = np.array(["A"] * 300)
-        labels = kmeans_define_subtypes(X, annotations, random_state=0, name_sep="::")
-        non_none = [lab for lab in labels if lab is not None]
+        df = kmeans_define_subtypes(X, annotations, random_state=0, name_sep="::", min_frac=0.0)
+        non_none = [lab for lab in df["subtype"] if lab is not None]
         assert len(non_none) > 0
         assert all(lab.startswith("A::") for lab in non_none)
 
@@ -206,8 +234,8 @@ class TestKmeansDefineSubtypes:
         X = _make_expression(101, 20, seed=6)
         annotations = np.array(["A"] * 100 + ["B"] * 1)
         with pytest.warns(UserWarning, match="only 1 cell"):
-            labels = kmeans_define_subtypes(X, annotations, random_state=0)
-        assert labels[-1] is None
+            df = kmeans_define_subtypes(X, annotations, random_state=0)
+        assert df["subtype"].iloc[-1] is None
 
     def test_extreme_min_frac_forces_single_fallback_subtype(self):
         # K>=2 (forced via k_heuristic) means no single cluster can hold
@@ -216,33 +244,38 @@ class TestKmeansDefineSubtypes:
         X = _make_expression(300, 20, seed=7)
         annotations = np.array(["A"] * 300)
         with pytest.warns(UserWarning, match="dropped as noise"):
-            labels = kmeans_define_subtypes(
-                X, annotations, random_state=0, min_frac=0.99, k_heuristic=lambda n: 5
+            df = kmeans_define_subtypes(
+                X, annotations, random_state=0, min_frac=0.99, k_heuristic=lambda n: 5,
+                subcluster_size=10, max_cells_per_type=1000,
             )
-        non_none = [lab for lab in labels if lab is not None]
+        non_none = [lab for lab in df["subtype"] if lab is not None]
         assert len(non_none) == 300
         assert set(non_none) == {"A_0"}
 
     def test_few_cells_get_single_subtype_no_clustering(self):
+        # k_heuristic pinned to guarantee K<=1 (the shortcut under test)
+        # regardless of what the default formula returns for 5 cells; this
+        # also makes subcluster_size/min_frac/max_cells_per_type irrelevant
+        # here, since the shortcut skips the clustering path entirely.
         X = _make_expression(5, 20, seed=8)
         annotations = np.array(["A"] * 5)
-        labels = kmeans_define_subtypes(X, annotations, random_state=0)
-        assert list(labels) == ["A_0"] * 5
+        df = kmeans_define_subtypes(X, annotations, random_state=0, k_heuristic=lambda n: 1)
+        assert list(df["subtype"]) == ["A_0"] * 5
 
     def test_reproducible_with_fixed_random_state(self):
         X = _make_expression(300, 20, seed=9)
         annotations = np.array(["A"] * 150 + ["B"] * 150)
-        labels1 = kmeans_define_subtypes(X, annotations, random_state=42)
-        labels2 = kmeans_define_subtypes(X, annotations, random_state=42)
-        assert list(labels1) == list(labels2)
+        df1 = kmeans_define_subtypes(X, annotations, random_state=42)
+        df2 = kmeans_define_subtypes(X, annotations, random_state=42)
+        pd.testing.assert_frame_equal(df1, df2)
 
     def test_sparse_and_dense_input_agree(self):
         X_dense = _make_expression(300, 20, seed=10)
         X_sparse = csr_matrix(X_dense)
         annotations = np.array(["A"] * 150 + ["B"] * 150)
-        labels_dense = kmeans_define_subtypes(X_dense, annotations, random_state=0)
-        labels_sparse = kmeans_define_subtypes(X_sparse, annotations, random_state=0)
-        assert list(labels_dense) == list(labels_sparse)
+        df_dense = kmeans_define_subtypes(X_dense, annotations, random_state=0)
+        df_sparse = kmeans_define_subtypes(X_sparse, annotations, random_state=0)
+        pd.testing.assert_frame_equal(df_dense, df_sparse)
 
     def test_gene_selection_path_with_many_genes(self):
         # >500 genes routes through _select_kmeans_genes; two major types
@@ -250,9 +283,9 @@ class TestKmeansDefineSubtypes:
         # single-type shortcut.
         X = _make_expression(200, 600, seed=11)
         annotations = np.array(["A"] * 100 + ["B"] * 100)
-        labels = kmeans_define_subtypes(X, annotations, random_state=0)
-        assert len(labels) == 200
-        assert any(lab is not None for lab in labels)
+        df = kmeans_define_subtypes(X, annotations, random_state=0)
+        assert len(df) == 200
+        assert any(lab is not None for lab in df["subtype"])
 
     def test_th_inner_logfold_reaches_gene_selection(self, capsys):
         X_a = _make_expression(100, 600, seed=13)
@@ -274,7 +307,9 @@ class TestKmeansDefineSubtypes:
 
     def test_multiple_major_types_hit_different_branches_in_one_call(self):
         # A: enough cells for normal clustering. B: exactly 1 cell (skipped
-        # with a warning). C: few cells, naturally yields K<=1.
+        # with a warning). C: few cells, yields K<=1. k_heuristic is pinned
+        # to guarantee this branch split (K=5 for A, K=1 for C) regardless
+        # of what the default formula would return for these cell counts.
         X_a = _make_expression(300, 20, seed=14)
         X_b = _make_expression(1, 20, seed=15)
         X_c = _make_expression(5, 20, seed=16)
@@ -282,18 +317,23 @@ class TestKmeansDefineSubtypes:
         annotations = np.array(["A"] * 300 + ["B"] * 1 + ["C"] * 5)
 
         with pytest.warns(UserWarning, match="only 1 cell"):
-            labels = kmeans_define_subtypes(X, annotations, random_state=0)
+            df = kmeans_define_subtypes(
+                X, annotations, random_state=0,
+                k_heuristic=lambda n: 5 if n > 100 else 1,
+                subcluster_size=10, max_cells_per_type=1000,
+            )
 
-        assert any(lab is not None and lab.startswith("A_") for lab in labels[:300])
-        assert labels[300] is None
-        assert list(labels[301:]) == ["C_0"] * 5
+        subtype = df["subtype"]
+        assert any(lab is not None and lab.startswith("A_") for lab in subtype[:300])
+        assert subtype.iloc[300] is None
+        assert list(subtype[301:]) == ["C_0"] * 5
 
     def test_all_major_types_too_small_returns_all_none(self):
         X = _make_expression(2, 20, seed=17)
         annotations = np.array(["A", "B"])
         with pytest.warns(UserWarning):
-            labels = kmeans_define_subtypes(X, annotations, random_state=0)
-        assert list(labels) == [None, None]
+            df = kmeans_define_subtypes(X, annotations, random_state=0)
+        assert list(df["subtype"]) == [None, None]
 
     @pytest.mark.parametrize("subcluster_size", [0, -1])
     def test_subcluster_size_below_one_raises(self, subcluster_size):

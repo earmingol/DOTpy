@@ -196,7 +196,9 @@ def kmeans_define_subtypes(
     verbose: bool = False,
     k_heuristic: Callable[[int], float] = _default_k_heuristic,
     max_cells_per_type: int = 10000,
-) -> np.ndarray:
+    annotations_key: str = "major",
+    subtype_key: str = "subtype",
+) -> pd.DataFrame:
     """
     Assign each cell a subtype label by sub-clustering each major type with
     k-means.
@@ -231,17 +233,24 @@ def kmeans_define_subtypes(
         Cap on how many of a major type's cells are used for clustering;
         types larger than this are randomly subsampled. Cells left out are
         not assigned a subtype. Must be >= 1.
+    annotations_key : str
+        Column name for the input annotations in the returned DataFrame.
+    subtype_key : str
+        Column name for the newly assigned subtypes in the returned
+        DataFrame.
 
     Returns
     -------
-    np.ndarray
-        Object array of subtype name strings, one per cell in X/annotations;
-        None for cells not assigned to any subtype.
+    pd.DataFrame
+        Two columns, annotations_key and subtype_key, one row per cell in
+        X/annotations. subtype_key is None for cells not assigned to any
+        subtype.
 
     Raises
     ------
     ValueError
-        If subcluster_size or max_cells_per_type is < 1.
+        If subcluster_size or max_cells_per_type is < 1, or if
+        annotations_key equals subtype_key.
 
     Warns
     -----
@@ -254,6 +263,8 @@ def kmeans_define_subtypes(
         raise ValueError(f"subcluster_size must be >= 1, got {subcluster_size}.")
     if max_cells_per_type < 1:
         raise ValueError(f"max_cells_per_type must be >= 1, got {max_cells_per_type}.")
+    if annotations_key == subtype_key:
+        raise ValueError(f"annotations_key and subtype_key must differ, both were '{annotations_key}'.")
 
     np.random.seed(random_state)
 
@@ -382,7 +393,10 @@ def kmeans_define_subtypes(
                 stacklevel=find_stack_level(),
             )
 
-    return labels_out
+    return pd.DataFrame({
+        annotations_key: annotations,
+        subtype_key: pd.Series(labels_out, dtype=object),
+    })
 
 
 def predefined_subtypes(
