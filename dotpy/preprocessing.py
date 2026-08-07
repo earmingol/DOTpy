@@ -14,6 +14,8 @@ from sklearn.cluster import KMeans, MiniBatchKMeans
 from sklearn.preprocessing import normalize as sk_normalize
 from sklearn.neighbors import NearestNeighbors
 
+from ._exceptions import find_stack_level
+
 
 def _select_kmeans_genes(
     ct_centroid: np.ndarray,
@@ -324,7 +326,7 @@ def _warn_mt_genes(adata: AnnData, context: str) -> None:
         )
 
 
-def _validate_reference_input(
+def validate_reference_input(
     adata: AnnData,
     cell_type_key: str,
     max_input_genes: int,
@@ -333,11 +335,33 @@ def _validate_reference_input(
     check_nonnegative: bool,
 ) -> None:
     """
-    Validate that adata is ready for reference aggregation.
-
-    Unlike the rest of setup_reference(), this never silently modifies adata --
+    Validate that adata is ready for reference aggregation, without modifying
+    adata. 
+    
     QC filtering, MT/HLA/RPL removal, and HVG selection are left to the caller
-    (e.g. via standard scanpy calls) before this function is invoked.
+    before this function is invoked. Called automatically by setup_reference(),
+    call it directly yourself if you are running the individual preprocessing 
+    steps rather than the wrapper.
+
+    Parameters
+    ----------
+    adata : AnnData
+        Reference single-cell data to validate.
+    cell_type_key : str
+        Key in adata.obs expected to contain cell type annotations.
+    max_input_genes : int
+        Raise if adata has more genes than this.
+    warn_mt : bool
+        Warn (not raise) if MT-/HLA-/RPL-prefixed genes are present.
+    check_counts : bool
+        Raise if adata.X does not look like raw (integer-valued) counts.
+    check_nonnegative : bool
+        Raise if adata.X contains negative values.
+
+    Raises
+    ------
+    ValueError
+        If any of the checks above fail.
     """
     if cell_type_key not in adata.obs.columns:
         raise ValueError(
@@ -465,7 +489,7 @@ def setup_reference(
         print("=" * 60)
         print(f"Input shape: {adata.shape}")
 
-    _validate_reference_input(
+    validate_reference_input(
         adata,
         cell_type_key=cell_type_key,
         max_input_genes=max_input_genes,
@@ -530,7 +554,7 @@ def _validate_spatial_input(
 ) -> None:
     """
     Validate/warn on spatial input before processing. Mirrors
-    _validate_reference_input()
+    validate_reference_input()
     """
     if warn_mt:
         _warn_mt_genes(adata, context="the spatial similarity computation")
