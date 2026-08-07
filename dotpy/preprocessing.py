@@ -385,6 +385,110 @@ def kmeans_define_subtypes(
     return labels_out
 
 
+def predefined_subtypes(
+    obs: pd.DataFrame,
+    level_keys: List[str],
+    subcluster_size: int = 10,
+    min_frac: float = 0.025,
+    k_heuristic: Callable[[int], float] = _default_k_heuristic,
+    verbose: bool = False,
+) -> pd.DataFrame:
+    """
+    Adapt a predefined, N-level subtype hierarchy after checking it is
+    consistent.
+
+    Parameters
+    ----------
+    obs : pd.DataFrame
+        Table containing the annotation columns, e.g. adata.obs.
+    level_keys : list of str
+        Column names in obs, ordered from coarsest (e.g. major cell type)
+        to finest. Must have at least 2 entries.
+    subcluster_size : int
+        Same meaning as in kmeans_define_subtypes. Used only to compute
+        the expected label count for the overclustering warning below.
+        Does not cap or drop labels. Must be >= 1.
+    min_frac : float
+        Same meaning as in kmeans_define_subtypes. Used only to flag
+        undersized labels below, never to drop them.
+    k_heuristic : callable
+        Same meaning as in kmeans_define_subtypes. Used only to compute
+        the expected label count for the overclustering warning below.
+    verbose : bool
+        Print a summary of finest-level label count, size range, and
+        expected label count for every coarsest-level group.
+
+    Returns
+    -------
+    pd.DataFrame
+        obs[level_keys], unchanged, with its original column names, order,
+        and index.
+
+    Raises
+    ------
+    ValueError
+        If subcluster_size is < 1, or propagated from
+        check_subtype_consistency if level_keys is invalid, a column is
+        missing from obs, contains missing values, or a label maps to
+        more than one label at a coarser level.
+
+    Warns
+    -----
+    UserWarning
+        For each coarsest-level group whose finest-level label count
+        exceeds what kmeans_define_subtypes would produce by default for
+        that group's cell count, or whose finest-level labels fall below
+        min_frac of that group's cells.
+    """
+    if subcluster_size < 1:
+        raise ValueError(f"subcluster_size must be >= 1, got {subcluster_size}.")
+
+    check_subtype_consistency(obs, level_keys)
+
+    coarsest_key = level_keys[0]
+    finest_key = level_keys[-1]
+    for coarse_val, group in obs.groupby(coarsest_key, observed=True):
+        n_cells = len(group)
+
+        # Same K formula kmeans_define_subtypes uses, so this flags a
+        # finest-level label count finer than what its defaults would
+        # produce for this many cells.
+        expected_k = min(subcluster_size, max(1, int(np.round(k_heuristic(n_cells)))))
+
+        sizes = group[finest_key].value_counts()
+        n_labels = len(sizes)
+
+        if n_labels > expected_k:
+            warnings.warn(
+                f"'{coarsest_key}'='{coarse_val}' has {n_labels} distinct "
+                f"'{finest_key}' labels, more than the ~{expected_k} "
+                f"kmeans_define_subtypes would produce by default for "
+                f"{n_cells} cells.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+
+        small = sizes[sizes < min_frac * n_cells]
+        if len(small) > 0:
+            warnings.warn(
+                f"'{coarsest_key}'='{coarse_val}' has {len(small)} "
+                f"'{finest_key}' label(s) below min_frac={min_frac} of "
+                f"its {n_cells} cells: {small.index.tolist()}.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+
+        if verbose:
+            print(
+                f"  '{coarsest_key}'='{coarse_val}', '{finest_key}': "
+                f"{n_labels} labels (expected ~{expected_k}), "
+                f"sizes {int(sizes.min())}-{int(sizes.max())}, "
+                f"{n_cells} cells"
+            )
+
+    return obs[level_keys].copy()
+
+
 def _get_de_genes_r_style(
     centroids: np.ndarray,
     max_genes: int,
