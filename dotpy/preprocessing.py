@@ -8,12 +8,14 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from typing import List, Optional, Dict
+from typing import Callable, List, Optional, Dict
 from anndata import AnnData
 from scipy.sparse import issparse, csr_matrix, vstack
 from sklearn.cluster import KMeans, MiniBatchKMeans
 from sklearn.preprocessing import normalize as sk_normalize
 from sklearn.neighbors import NearestNeighbors
+
+from ._exceptions import find_stack_level
 
 from ._exceptions import find_stack_level
 
@@ -176,6 +178,211 @@ def _kmeans_subcluster(
             labels[labels == nc] = -1
 
     return labels
+
+
+def _default_k_heuristic(n_cells: int) -> float:
+    """R-ported heuristic: a major type's natural subtype count from its cell count."""
+    return 2 * np.log(n_cells) - 7
+
+
+def kmeans_define_subtypes(
+    X,
+    annotations: np.ndarray,
+    subcluster_size: int = 10,
+    th_inner_logfold: float = 0.75,
+    min_frac: float = 0.025,
+    name_sep: str = "_",
+    random_state: int = 42,
+    verbose: bool = False,
+    k_heuristic: Callable[[int], float] = _default_k_heuristic,
+    max_cells_per_type: int = 10000,
+) -> np.ndarray:
+    """
+    Assign each cell a subtype label by sub-clustering each major type with
+    k-means.
+
+    Parameters
+    ----------
+    X : array-like or sparse matrix
+        Cell x gene expression matrix.
+    annotations : np.ndarray
+        Major type label for each cell (same length as X's first axis).
+    subcluster_size : int
+        Maximum number of subtypes per major type -- always applied as a
+        cap on top of k_heuristic's result, regardless of which heuristic
+        is used. Must be >= 1.
+    th_inner_logfold : float
+        Log-fold threshold for selecting genes used to find subtypes.
+    min_frac : float
+        Minimum fraction of a major type's cells a subtype must contain to
+        be kept; smaller ones are dropped as noise. 0 disables dropping.
+    name_sep : str
+        Separator used to build subtype names from their major type and an
+        index, e.g. f"{major_type}{name_sep}{i}".
+    random_state : int
+        Random seed for reproducibility.
+    verbose : bool
+        Print progress messages.
+    k_heuristic : callable
+        Maps a major type's (sampled) cell count to its natural subtype
+        count, before the subcluster_size cap is applied. Defaults to the
+        R-ported heuristic ``2 * log(n_cells) - 7``.
+    max_cells_per_type : int
+        Cap on how many of a major type's cells are used for clustering;
+        types larger than this are randomly subsampled. Cells left out are
+        not assigned a subtype. Must be >= 1.
+
+    Returns
+    -------
+    np.ndarray
+        Object array of subtype name strings, one per cell in X/annotations;
+        None for cells not assigned to any subtype.
+
+    Raises
+    ------
+    ValueError
+        If subcluster_size or max_cells_per_type is < 1.
+
+    Warns
+    -----
+    UserWarning
+        If a major type has too few cells to sub-cluster, if all of a major
+        type's candidate subtypes were dropped as noise, or if any cells
+        were dropped as noise.
+    """
+    if subcluster_size < 1:
+        raise ValueError(f"subcluster_size must be >= 1, got {subcluster_size}.")
+    if max_cells_per_type < 1:
+        raise ValueError(f"max_cells_per_type must be >= 1, got {max_cells_per_type}.")
+
+    np.random.seed(random_state)
+
+    n_genes = X.shape[1]
+    labels_out = np.full(X.shape[0], None, dtype=object)
+
+    major_types = np.unique(annotations)
+
+    # Coarse per-major-type centroids, used only to pick marker-like genes
+    # for clustering below -- skipped entirely if there aren't enough genes
+    # to need narrowing down first.
+    major_centroids = None
+    major_ratios = None
+    if n_genes > 500:
+        # Subsample each major type to bound the cost of these centroids.
+        candidate_indices = []
+        candidate_types = []
+        for ct in major_types:
+            ct_idx = np.where(annotations == ct)[0]
+            if len(ct_idx) > 1000:
+                ct_idx = np.random.choice(ct_idx, 1000, replace=False)
+            candidate_indices.extend(ct_idx)
+            candidate_types.extend([ct] * len(ct_idx))
+        candidate_indices = np.array(candidate_indices)
+        candidate_types = np.array(candidate_types)
+
+        # One centroid + abundance ratio per major type, from the subsample.
+        major_centroids_list = []
+        major_ratios = {}
+        for ct in major_types:
+            ct_mask = candidate_types == ct
+            if issparse(X):
+                centroid = np.asarray(X[candidate_indices[ct_mask]].mean(axis=0)).flatten()
+            else:
+                centroid = X[candidate_indices[ct_mask]].mean(axis=0)
+            major_centroids_list.append(centroid)
+            major_ratios[ct] = int((annotations == ct).sum())
+        total = sum(major_ratios.values())
+        major_ratios = {k: v / total for k, v in major_ratios.items()}
+        major_centroids = np.array(major_centroids_list)
+
+    for ct_pos, ct in enumerate(major_types):
+        ct_indices = np.where(annotations == ct)[0]
+
+        # Too few cells to form even one meaningful sub-cluster.
+        if len(ct_indices) <= 1:
+            warnings.warn(
+                f"Major type '{ct}' has only {len(ct_indices)} cell(s); at "
+                f"least 2 are needed to sub-cluster, so it has no subtype "
+                f"assigned.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+            continue
+
+        # Bound clustering cost; cells left out simply get no subtype.
+        sampled_indices = ct_indices
+        if len(ct_indices) > max_cells_per_type:
+            sampled_indices = np.random.choice(ct_indices, max_cells_per_type, replace=False)
+
+        X_ct = X[sampled_indices]
+
+        # Heuristic target subtype count, capped at subcluster_size.
+        K = min(subcluster_size, max(1, int(np.round(k_heuristic(len(sampled_indices))))))
+
+        # Skip clustering for too few cells for more than one subtype
+        if K <= 1:
+            labels_out[sampled_indices] = f"{ct}{name_sep}0"
+            if verbose:
+                print(f"  {ct}: single subtype '{ct}{name_sep}0' ({len(sampled_indices)} cells)")
+            continue
+
+        # Narrow down to marker-like genes before clustering
+        kmeans_genes = np.arange(n_genes)
+        if n_genes > 500:
+            kmeans_genes = _select_kmeans_genes(
+                ct_centroid=major_centroids[ct_pos],
+                major_centroids=major_centroids,
+                major_ratios=major_ratios,
+                ct_name=ct,
+                th_logfold=th_inner_logfold,
+                max_genes=500,
+            )
+
+        if verbose:
+            print(f"  Clustering {len(sampled_indices)} '{ct}' cells into "
+                  f"~{K} subtypes (using {len(kmeans_genes)} genes)...")
+
+        labels = _kmeans_subcluster(
+            X_ct=X_ct,
+            gene_indices=kmeans_genes,
+            K=K,
+            min_frac=min_frac,
+            random_state=random_state,
+        )
+
+        valid_mask = labels >= 0
+        n_dropped_cells = int((~valid_mask).sum())
+
+        # Fall back to one subtype for the whole (sampled) major type.
+        # if every candidate sub-cluster was too small to keep
+        if valid_mask.sum() == 0:
+            labels_out[sampled_indices] = f"{ct}{name_sep}0"
+            warnings.warn(
+                f"All candidate subtypes of major type '{ct}' were below "
+                f"min_frac={min_frac} and dropped as noise; assigned a "
+                f"single subtype '{ct}{name_sep}0' instead.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+            continue
+
+        # Name and assign each surviving sub-cluster; noise cells (-1) are
+        # skipped, leaving them None in labels_out.
+        unique_labels = np.unique(labels[valid_mask])
+        for i, sc_label in enumerate(unique_labels):
+            cell_mask = labels == sc_label
+            labels_out[sampled_indices[cell_mask]] = f"{ct}{name_sep}{i}"
+
+        if n_dropped_cells > 0:
+            warnings.warn(
+                f"Dropped {n_dropped_cells} cell(s) from major type '{ct}' "
+                f"as noise (subtype(s) below min_frac={min_frac} of its "
+                f"{len(sampled_indices)} sampled cells).",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+
+    return labels_out
 
 
 def _get_de_genes_r_style(
