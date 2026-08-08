@@ -503,6 +503,96 @@ def predefined_subtypes(
     return obs[level_keys].copy()
 
 
+def summarize_subtypes(X, labels: pd.DataFrame, verbose: bool = False) -> Dict:
+    """
+    Aggregate cells into per-subtype centroids from a subtype hierarchy.
+
+    Parameters
+    ----------
+    X : array-like or sparse matrix
+        Cell x gene expression matrix, row-aligned with labels.
+    labels : pd.DataFrame
+        Subtype hierarchy for each cell, as returned by
+        kmeans_define_subtypes or predefined_subtypes: one column per
+        level, ordered from coarsest to finest. Cells with a missing
+        finest-level label are excluded.
+    verbose : bool
+        Print a summary of how many cells and groups were aggregated.
+
+    Returns
+    -------
+    dict
+        'centroids' : mean expression profile per surviving finest-level
+        group.
+        'hierarchy' : labels' columns for each surviving group, aligned
+        with 'centroids' rows.
+        'ratios' : fraction of cells per coarsest-level group, restricted
+        to groups with at least one surviving cell.
+
+    Raises
+    ------
+    ValueError
+        Propagated from check_subtype_consistency if labels' columns are
+        inconsistent among cells with a finest-level label.
+
+    Warns
+    -----
+    UserWarning
+        For any finest-level group with fewer than 3 cells.
+    """
+    coarsest_key = labels.columns[0]
+    finest_key = labels.columns[-1]
+
+    valid_mask = labels[finest_key].notna().to_numpy()
+    X_valid = X[valid_mask]
+    labels_valid = labels[valid_mask].reset_index(drop=True)
+
+    check_subtype_consistency(labels_valid, list(labels_valid.columns))
+
+    centroids_list = []
+    hierarchy_rows = []
+    for label, group in labels_valid.groupby(finest_key, observed=True):
+        idx = group.index.to_numpy()
+
+        if len(idx) < 3:
+            warnings.warn(
+                f"'{finest_key}'='{label}' has only {len(idx)} cell(s); "
+                f"centroids from fewer than 3 cells may be unreliable.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+
+        if issparse(X_valid):
+            centroid = np.asarray(X_valid[idx].mean(axis=0)).flatten()
+        else:
+            centroid = X_valid[idx].mean(axis=0)
+        centroids_list.append(centroid)
+        hierarchy_rows.append(group.iloc[0,:])
+
+    if issparse(X):
+        centroids = vstack([csr_matrix(c) for c in centroids_list])
+    else:
+        centroids = np.array(centroids_list)
+
+    hierarchy = pd.DataFrame(hierarchy_rows).reset_index(drop=True)
+
+    # Ratios use each coarsest-level group's full original cell count (not
+    # reduced by finest-level drops within it), restricted to groups with
+    # at least one surviving cell, matching _aggregate_reference.
+    full_counts = labels[coarsest_key].value_counts()
+    surviving = full_counts[full_counts.index.isin(labels_valid[coarsest_key].unique())]
+    ratios = (surviving / surviving.sum()).to_dict()
+
+    if verbose:
+        print(
+            f"Summarized {len(labels_valid)} cells into "
+            f"{len(centroids_list)} '{finest_key}' groups across "
+            f"{len(ratios)} '{coarsest_key}' groups."
+        )
+
+    return {"centroids": centroids, "hierarchy": hierarchy, "ratios": ratios}
+
+
 def _get_de_genes_r_style(
     centroids: np.ndarray,
     max_genes: int,
