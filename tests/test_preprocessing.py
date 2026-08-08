@@ -3,13 +3,14 @@ import re
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, issparse
 
 from dotpy.preprocessing import (
     _default_k_heuristic,
     check_subtype_consistency,
     kmeans_define_subtypes,
     predefined_subtypes,
+    summarize_subtypes,
 )
 
 
@@ -493,3 +494,186 @@ class TestPredefinedSubtypes:
         predefined_subtypes(obs, ["major", "subtype"], verbose=False)
         out = capsys.readouterr().out
         assert out == ""
+
+
+class TestSummarizeSubtypes:
+    def test_basic_output_shape_and_ratios(self):
+        labels = _make_obs({"A": [10, 10], "B": [10]})
+        X = _make_expression(30, 5, seed=0)
+        summary = summarize_subtypes(X, labels)
+        assert summary["centroids"].shape == (3, 5)
+        assert list(summary["hierarchy"].columns) == ["major", "subtype"]
+        assert len(summary["hierarchy"]) == 3
+        assert set(summary["ratios"].keys()) == {"A", "B"}
+        assert summary["ratios"]["A"] == pytest.approx(20 / 30)
+        assert summary["ratios"]["B"] == pytest.approx(10 / 30)
+        assert sum(summary["ratios"].values()) == pytest.approx(1.0)
+
+    def test_centroid_values_are_correct_means(self):
+        labels = pd.DataFrame({
+            "major": ["A"] * 6,
+            "subtype": ["A_0"] * 3 + ["A_1"] * 3,
+        })
+        X = np.array([
+            [1.0, 2.0],
+            [3.0, 4.0],
+            [5.0, 6.0],
+            [10.0, 20.0],
+            [30.0, 40.0],
+            [50.0, 60.0],
+        ])
+        summary = summarize_subtypes(X, labels)
+        subtype_col = summary["hierarchy"]["subtype"].to_numpy()
+        idx_a0 = int(np.where(subtype_col == "A_0")[0][0])
+        idx_a1 = int(np.where(subtype_col == "A_1")[0][0])
+        assert np.allclose(summary["centroids"][idx_a0], [3.0, 4.0])
+        assert np.allclose(summary["centroids"][idx_a1], [30.0, 40.0])
+
+    def test_hierarchy_crosswalk_matches_each_groups_ancestry(self):
+        labels = pd.DataFrame({
+            "major": ["T"] * 12,
+            "meso": ["T_m0"] * 6 + ["T_m1"] * 6,
+            "fine": ["T_m0_f0"] * 3 + ["T_m0_f1"] * 3 + ["T_m1_f0"] * 3 + ["T_m1_f1"] * 3,
+        })
+        X = _make_expression(12, 4, seed=1)
+        summary = summarize_subtypes(X, labels)
+        hierarchy = summary["hierarchy"]
+        assert len(hierarchy) == 4
+
+        expected_ancestry = {
+            "T_m0_f0": ("T", "T_m0"),
+            "T_m0_f1": ("T", "T_m0"),
+            "T_m1_f0": ("T", "T_m1"),
+            "T_m1_f1": ("T", "T_m1"),
+        }
+        for _, row in hierarchy.iterrows():
+            assert (row["major"], row["meso"]) == expected_ancestry[row["fine"]]
+
+        # centroids stay row-aligned with hierarchy
+        idx_f0 = int(np.where(hierarchy["fine"].to_numpy() == "T_m0_f0")[0][0])
+        assert np.allclose(summary["centroids"][idx_f0], X[:3].mean(axis=0))
+
+    def test_four_level_hierarchy_supported(self):
+        labels = pd.DataFrame({
+            "l0": ["X"] * 8,
+            "l1": ["X_a"] * 4 + ["X_b"] * 4,
+            "l2": ["X_a_i"] * 4 + ["X_b_i"] * 4,
+            "l3": ["X_a_i_1"] * 4 + ["X_b_i_1"] * 4,
+        })
+        X = _make_expression(8, 3, seed=2)
+        summary = summarize_subtypes(X, labels)
+        assert list(summary["hierarchy"].columns) == ["l0", "l1", "l2", "l3"]
+        assert summary["centroids"].shape == (2, 3)
+        assert set(summary["ratios"].keys()) == {"X"}
+
+    def test_missing_finest_label_excluded(self):
+        labels = pd.DataFrame({
+            "major": ["A"] * 10,
+            "subtype": ["A_0"] * 7 + [None] * 3,
+        })
+        X = _make_expression(10, 4, seed=3)
+        summary = summarize_subtypes(X, labels)
+        assert summary["centroids"].shape == (1, 4)
+        assert np.allclose(summary["centroids"][0], X[:7].mean(axis=0))
+        assert list(summary["hierarchy"]["subtype"]) == ["A_0"]
+
+    def test_ratios_use_full_original_coarsest_count(self):
+        # major "A" has 10 cells total, only 7 keep a finest-level label;
+        # its ratio must reflect 10, not 7, matching _aggregate_reference.
+        labels = pd.DataFrame({
+            "major": ["A"] * 10 + ["B"] * 5,
+            "subtype": ["A_0"] * 7 + [None] * 3 + ["B_0"] * 5,
+        })
+        X = _make_expression(15, 4, seed=4)
+        summary = summarize_subtypes(X, labels)
+        assert summary["ratios"]["A"] == pytest.approx(10 / 15)
+        assert summary["ratios"]["B"] == pytest.approx(5 / 15)
+
+    def test_fully_dropped_coarsest_group_excluded_and_renormalized(self):
+        labels = pd.DataFrame({
+            "major": ["A"] * 5 + ["B"] * 5,
+            "subtype": [None] * 5 + ["B_0"] * 5,
+        })
+        X = _make_expression(10, 4, seed=5)
+        summary = summarize_subtypes(X, labels)
+        assert set(summary["ratios"].keys()) == {"B"}
+        assert summary["ratios"]["B"] == pytest.approx(1.0)
+        assert summary["centroids"].shape == (1, 4)
+
+    @pytest.mark.parametrize("n_cells", [1, 2])
+    def test_small_group_warns_below_three_cells(self, n_cells):
+        labels = pd.DataFrame({
+            "major": ["A"] * n_cells,
+            "subtype": ["A_0"] * n_cells,
+        })
+        X = _make_expression(n_cells, 4, seed=6)
+        with pytest.warns(UserWarning, match=r"has only \d+ cell"):
+            summarize_subtypes(X, labels)
+
+    def test_no_warning_at_exactly_three_cells(self, recwarn):
+        labels = pd.DataFrame({
+            "major": ["A"] * 3,
+            "subtype": ["A_0"] * 3,
+        })
+        X = _make_expression(3, 4, seed=7)
+        summarize_subtypes(X, labels)
+        assert len(recwarn) == 0
+
+    def test_inconsistent_hierarchy_raises(self):
+        labels = pd.DataFrame({
+            "major": ["A", "B"],
+            "subtype": ["S1", "S1"],
+        })
+        X = _make_expression(2, 4, seed=8)
+        with pytest.raises(ValueError, match="Inconsistent hierarchy"):
+            summarize_subtypes(X, labels)
+
+    def test_sparse_and_dense_agree(self):
+        labels = _make_obs({"A": [5, 5], "B": [5]})
+        X_dense = _make_expression(15, 4, seed=9)
+        X_sparse = csr_matrix(X_dense)
+
+        summary_dense = summarize_subtypes(X_dense, labels)
+        summary_sparse = summarize_subtypes(X_sparse, labels)
+
+        assert isinstance(summary_dense["centroids"], np.ndarray)
+        assert issparse(summary_sparse["centroids"])
+        assert np.allclose(summary_dense["centroids"], summary_sparse["centroids"].toarray())
+
+    def test_verbose_prints_summary(self, capsys):
+        labels = _make_obs({"A": [5, 5]})
+        X = _make_expression(10, 4, seed=10)
+        summarize_subtypes(X, labels, verbose=True)
+        out = capsys.readouterr().out
+        assert "10 cells" in out
+        assert "2 'subtype' groups" in out
+        assert "1 'major' groups" in out
+
+    def test_verbose_false_prints_nothing(self, capsys):
+        labels = _make_obs({"A": [5, 5]})
+        X = _make_expression(10, 4, seed=11)
+        summarize_subtypes(X, labels, verbose=False)
+        out = capsys.readouterr().out
+        assert out == ""
+
+    def test_composes_with_kmeans_define_subtypes_output(self):
+        X = _make_expression(300, 20, seed=12)
+        annotations = np.array(["A"] * 150 + ["B"] * 150)
+        labels = kmeans_define_subtypes(X, annotations, subcluster_size=3, random_state=0)
+        summary = summarize_subtypes(X, labels)
+        assert summary["centroids"].shape[1] == 20
+        assert set(summary["hierarchy"]["major"].unique()) <= {"A", "B"}
+        assert sum(summary["ratios"].values()) == pytest.approx(1.0)
+
+    def test_composes_with_predefined_subtypes_output(self):
+        # repeat the fixture 4x so every fine-level group has 4 cells,
+        # comfortably above the <3-cell warning threshold.
+        obs_wide = pd.concat([_consistent_3level_obs()] * 4, ignore_index=True)
+        X = _make_expression(len(obs_wide), 6, seed=13)
+        labels = predefined_subtypes(
+            obs_wide, ["major", "meso", "fine"], min_frac=0.0, k_heuristic=lambda n: 999
+        )
+        summary = summarize_subtypes(X, labels)
+        assert list(summary["hierarchy"].columns) == ["major", "meso", "fine"]
+        assert summary["centroids"].shape[1] == 6
+        assert sum(summary["ratios"].values()) == pytest.approx(1.0)
