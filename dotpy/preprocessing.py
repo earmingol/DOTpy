@@ -923,7 +923,7 @@ def _warn_mt_genes(adata: AnnData, context: str) -> None:
 
 def validate_reference_input(
     adata: AnnData,
-    cell_type_key: str,
+    cell_type_key: Union[str, List[str]],
     max_input_genes: int,
     warn_mt: bool,
     check_counts: bool,
@@ -931,19 +931,21 @@ def validate_reference_input(
 ) -> None:
     """
     Validate that adata is ready for reference aggregation, without modifying
-    adata. 
-    
+    adata.
+
     QC filtering, MT/HLA/RPL removal, and HVG selection are left to the caller
     before this function is invoked. Called automatically by setup_reference(),
-    call it directly yourself if you are running the individual preprocessing 
+    call it directly yourself if you are running the individual preprocessing
     steps rather than the wrapper.
 
     Parameters
     ----------
     adata : AnnData
         Reference single-cell data to validate.
-    cell_type_key : str
-        Key in adata.obs expected to contain cell type annotations.
+    cell_type_key : str or list of str
+        Key(s) in adata.obs expected to contain cell type annotations. A
+        single key or a list of keys are both checked the same way, every
+        one of them.
     max_input_genes : int
         Raise if adata has more genes than this.
     warn_mt : bool
@@ -958,17 +960,19 @@ def validate_reference_input(
     ValueError
         If any of the checks above fail.
     """
-    if cell_type_key not in adata.obs.columns:
-        raise ValueError(
-            f"cell_type_key '{cell_type_key}' not found in adata.obs. "
-            f"Available columns: {list(adata.obs.columns)}"
-        )
-    if adata.obs[cell_type_key].isna().any():
-        n_na = int(adata.obs[cell_type_key].isna().sum())
-        raise ValueError(
-            f"cell_type_key '{cell_type_key}' has {n_na} missing (NaN) value(s). "
-            "Remove or annotate these cells before calling setup_reference()."
-        )
+    cell_type_keys = [cell_type_key] if isinstance(cell_type_key, str) else cell_type_key
+    for key in cell_type_keys:
+        if key not in adata.obs.columns:
+            raise ValueError(
+                f"cell_type_key '{key}' not found in adata.obs. "
+                f"Available columns: {list(adata.obs.columns)}"
+            )
+        if adata.obs[key].isna().any():
+            n_na = int(adata.obs[key].isna().sum())
+            raise ValueError(
+                f"cell_type_key '{key}' has {n_na} missing (NaN) value(s). "
+                "Remove or annotate these cells before calling setup_reference()."
+            )
 
     X = adata.X
     data = X.data if issparse(X) else np.asarray(X).ravel()
@@ -1016,33 +1020,43 @@ def validate_reference_input(
 
 def setup_reference(
     adata: AnnData,
-    cell_type_key: str,
+    cell_type_key: Union[str, List[str]],
     subcluster_size: int = 10,
     max_genes: int = 5000,
     max_input_genes: int = 5000,
     th_inner_logfold: float = 0.75,
+    min_frac: float = 0.025,
     random_state: int = 42,
     warn_mt: bool = True,
     check_counts: bool = True,
     check_nonnegative: bool = True,
+    kws_kmeans: Optional[Dict] = None,
+    kws_predefined: Optional[Dict] = None,
+    kws_de_genes: Optional[Dict] = None,
     verbose: bool = False,
-) -> Dict:
+) -> AnnData:
     """
     Aggregate and sub-cluster a reference single-cell RNA-seq dataset for DOT
     (R-compatible algorithm).
 
     This does not run QC filtering, MT/HLA/RPL removal, or HVG selection --
     those are standard scanpy steps left to the caller. adata is expected to
-    already be filtered (no empty cells/genes), with raw counts in .X.
+    already be filtered (no empty cells/genes), with raw counts in .X (for single-cell RNA-seq data).
 
     Parameters
     ----------
     adata : AnnData
         Reference single-cell data, pre-filtered, with raw (positive) counts in .X.
-    cell_type_key : str
-        Key in adata.obs containing cell type annotations.
+    cell_type_key : str or list of str
+        Column(s) in adata.obs with the cell type hierarchy, ordered
+        coarsest to finest. A single column (as a str, or a list with one
+        entry) means subtypes are discovered with k-means; a list with two
+        or more entries means subtypes are taken as given via
+        predefined_subtypes.
     subcluster_size : int
-        Maximum number of sub-clusters per cell type.
+        Maximum number of subtypes per cell type. Caps clustering directly
+        on the k-means path; used as the reference cap for the
+        overclustering warning on the predefined path.
     max_genes : int
         Maximum number of DE genes to keep in the output.
     max_input_genes : int
@@ -1051,9 +1065,14 @@ def setup_reference(
         Independent of max_genes -- run your own HVG selection first if you
         need to go above this.
     th_inner_logfold : float
-        Log-fold threshold for gene selection in sub-clustering.
+        Log-fold threshold for gene selection in sub-clustering (k-means
+        path only).
+    min_frac : float
+        Minimum fraction of a cell type's cells a subtype must contain;
+        smaller ones are dropped as noise on the k-means path, or flagged
+        (never dropped) on the predefined path. 0 disables k-means dropping.
     random_state : int
-        Random seed for reproducibility.
+        Random seed for reproducibility (k-means path only).
     warn_mt : bool
         Warn (with per-prefix gene counts) if MT-/HLA-/RPL-prefixed genes are
         present in the AnnData. They are not removed automatically.
@@ -1065,18 +1084,31 @@ def setup_reference(
         inherently scaled/centered data, e.g. spatial proteomics. Note this
         only lifts the input check -- it does not change the sub-clustering
         gene-selection or DE-ranking math (_select_kmeans_genes,
-        _get_de_genes_r_style), which compute log-fold-changes and assume
+        select_de_genes), which compute log-fold-changes and assume
         non-negative values. With negative input those can silently produce
         NaNs (via log of a non-positive ratio) rather than raising, so treat
         this as a known limitation, not a validated code path, until that
         math is revisited.
+    kws_kmeans : dict, optional
+        Extra keyword arguments forwarded to kmeans_define_subtypes()
+        (e.g. k_heuristic, max_cells_per_type, name_sep); see its
+        docstring. Only used on the k-means path.
+    kws_predefined : dict, optional
+        Extra keyword arguments forwarded to predefined_subtypes() (e.g.
+        k_heuristic); see its docstring. Only used on the predefined path.
+    kws_de_genes : dict, optional
+        Extra keyword arguments forwarded to select_de_genes() (e.g.
+        method, return_scores); see its docstring. Used on both paths.
     verbose : bool
         Print progress messages.
 
     Returns
     -------
-    dict
-        'X_sparse', 'clusters', 'ratios', 'genes'
+    AnnData
+        One row per subtype centroid. X holds the centroid x DE-gene
+        matrix, obs holds the subtype hierarchy (one column per level,
+        coarsest to finest), var_names holds the DE genes, and
+        uns['ratios'] holds each coarsest-level group's cell fraction.
     """
     if verbose:
         print("=" * 60)
@@ -1084,9 +1116,16 @@ def setup_reference(
         print("=" * 60)
         print(f"Input shape: {adata.shape}")
 
+    kws_kmeans = kws_kmeans or {}
+    kws_predefined = kws_predefined or {}
+    kws_de_genes = kws_de_genes or {}
+
+    keys = [cell_type_key] if isinstance(cell_type_key, str) else list(cell_type_key)
+    coarsest_key = keys[0]
+
     validate_reference_input(
         adata,
-        cell_type_key=cell_type_key,
+        cell_type_key=keys,
         max_input_genes=max_input_genes,
         warn_mt=warn_mt,
         check_counts=check_counts,
@@ -1094,41 +1133,56 @@ def setup_reference(
     )
 
     X = adata.X
-    annotations = adata.obs[cell_type_key].values.astype(str)
     genes = adata.var_names.values
 
     if verbose:
-        print("\nAggregating and sub-clustering cell types...")
+        print("\nDefining subtypes...")
 
-    ref_agg = _aggregate_reference(
-        X=X,
-        annotations=annotations,
-        cluster_size=subcluster_size,
-        th_inner_logfold=th_inner_logfold,
-        random_state=random_state,
-        verbose=verbose
-    )
+    if len(keys) == 1:
+        annotations = adata.obs[coarsest_key].values.astype(str)
+        labels = kmeans_define_subtypes(
+            X, annotations,
+            subcluster_size=subcluster_size,
+            th_inner_logfold=th_inner_logfold,
+            min_frac=min_frac,
+            random_state=random_state,
+            verbose=verbose,
+            annotations_key=coarsest_key,
+            **kws_kmeans,
+        )
+    else:
+        labels = predefined_subtypes(
+            adata.obs, keys,
+            subcluster_size=subcluster_size,
+            min_frac=min_frac,
+            verbose=verbose,
+            **kws_predefined,
+        )
 
     if verbose:
-        print("\nSelecting differentially expressed genes (R-style)...")
+        print("\nSummarizing subtypes into centroids...")
 
-    de_genes = _get_de_genes_r_style(
-        centroids=ref_agg['sub_centroids'],
-        max_genes=max_genes,
-        verbose=verbose
-    )
+    summary = summarize_subtypes(X, labels, verbose=verbose)
 
-    if issparse(ref_agg['sub_centroids']):
-        X_subset = ref_agg['sub_centroids'][:, de_genes]
+    if verbose:
+        print("\nSelecting differentially expressed genes...")
+
+    de_result = select_de_genes(summary['centroids'], max_genes=max_genes, verbose=verbose, **kws_de_genes)
+    if kws_de_genes.get('return_scores'):
+        de_genes, de_scores = de_result
     else:
-        X_subset = ref_agg['sub_centroids'][:, de_genes]
+        de_genes, de_scores = de_result, None
+    X_subset = summary['centroids'][:, de_genes]
 
-    result = {
-        'X_sparse': X_subset,
-        'clusters': ref_agg['clusters'],
-        'ratios': ref_agg['major_ratios'],
-        'genes': genes[de_genes]
-    }
+    obs = summary['hierarchy']
+    obs.index = summary['hierarchy'][summary['hierarchy'].columns[-1]]
+    obs.index.name = None
+
+    var = pd.DataFrame(index=genes[de_genes])
+    ref_adata = AnnData(X=X_subset, obs=obs, var=var)
+    if de_scores is not None:
+        ref_adata.uns['de_scores'] = de_scores
+    ref_adata.uns['ratios'] = summary['ratios']
 
     if verbose:
         print(f"\n{'=' * 60}")
@@ -1140,7 +1194,7 @@ def setup_reference(
             print(f"  - Sparsity: {sparsity:.2%}")
         print(f"{'=' * 60}")
 
-    return result
+    return ref_adata
 
 
 def _validate_spatial_input(
