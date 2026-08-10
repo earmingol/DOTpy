@@ -583,7 +583,7 @@ class TestSummarizeSubtypes:
 
     def test_ratios_use_full_original_coarsest_count(self):
         # major "A" has 10 cells total, only 7 keep a finest-level label;
-        # its ratio must reflect 10, not 7, matching _aggregate_reference.
+        # its ratio must reflect 10, not 7.
         labels = pd.DataFrame({
             "major": ["A"] * 10 + ["B"] * 5,
             "subtype": ["A_0"] * 7 + [None] * 3 + ["B_0"] * 5,
