@@ -8,7 +8,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from typing import Callable, List, Optional, Dict
+from typing import Callable, List, Optional, Dict, Union
 from anndata import AnnData
 from scipy.sparse import issparse, csr_matrix, vstack
 from sklearn.cluster import KMeans, MiniBatchKMeans
@@ -591,6 +591,105 @@ def summarize_subtypes(X, labels: pd.DataFrame, verbose: bool = False) -> Dict:
         )
 
     return {"centroids": centroids, "hierarchy": hierarchy, "ratios": ratios}
+
+
+def _de_scores_logfc_rank(centroids: np.ndarray) -> np.ndarray:
+    """R-style median-rank log-fold-change gene scores; lower is more distinctive."""
+    C, G = centroids.shape
+    centroids = centroids + 1e-9
+
+    gene_scores = np.zeros((C, G), dtype=np.float32)
+    for i in range(C):
+        this_ct = np.tile(centroids[i:i + 1, :], (C - 1, 1))
+        other_ct = np.delete(centroids, i, axis=0)
+        logfc = np.log(this_ct / other_ct)
+
+        ranks = np.empty_like(logfc)
+        for j in range(C - 1):
+            ranks[j, :] = G - np.argsort(np.argsort(logfc[j, :]))
+
+        gene_scores[i, :] = np.median(ranks, axis=0)
+
+    return gene_scores
+
+
+_DE_SCORE_METHODS: Dict[str, Callable[[np.ndarray], np.ndarray]] = {
+    "logfc_rank": _de_scores_logfc_rank,
+}
+
+
+def select_de_genes(
+    centroids,
+    max_genes: int = 5000,
+    method: Union[str, Callable[[np.ndarray], np.ndarray]] = "logfc_rank",
+    return_scores: bool = False,
+    verbose: bool = False,
+):
+    """
+    Select the most differentially expressed genes across subtype centroids.
+
+    Parameters
+    ----------
+    centroids : array-like or sparse matrix
+        Subtype centroids, shape (C, G): one row per subtype, one column
+        per gene.
+    max_genes : int
+        Maximum number of genes to select.
+    method : str or callable
+        The name of a built-in method, or a custom scoring callable. 
+        'logfc_rank' (the default R-style method) is currently
+        the only built-in method implemented. A callable takes the dense
+        (C, G) centroids and returns a (C, G) float array of per-subtype,
+        per-gene scores, where lower means more distinctive. It must not
+        mutate its input.
+    return_scores : bool
+        Also return the (C, G) score matrix used for selection.
+    verbose : bool
+        Print progress messages.
+
+    Returns
+    -------
+    np.ndarray
+        Indices of the selected genes.
+    np.ndarray, optional
+        The (C, G) score matrix used for selection, if return_scores is
+        True. None if max_genes already covers every gene, since no
+        scoring took place.
+
+    Raises
+    ------
+    ValueError
+        If method is a string not found in the scoring method registry.
+    """
+    n_genes = centroids.shape[1]
+
+    if n_genes <= max_genes:
+        top_genes = np.arange(n_genes)
+        return (top_genes, None) if return_scores else top_genes
+
+    if isinstance(method, str):
+        if method not in _DE_SCORE_METHODS:
+            raise ValueError(f"Unknown method '{method}'. Available: {list(_DE_SCORE_METHODS)}.")
+        scorer = _DE_SCORE_METHODS[method]
+    else:
+        scorer = method
+
+    centroids_dense = centroids.toarray() if issparse(centroids) else np.asarray(centroids)
+
+    if verbose:
+        method_name = method if isinstance(method, str) else getattr(method, "__name__", "custom")
+        print(
+            f"Computing gene scores ({method_name}) for {centroids_dense.shape[0]} "
+            f"clusters, {n_genes} genes..."
+        )
+
+    gene_scores = scorer(centroids_dense)
+    top_genes = np.argsort(gene_scores.min(axis=0))[:max_genes]
+
+    if verbose:
+        print(f"Selected {len(top_genes)} DE genes")
+
+    return (top_genes, gene_scores) if return_scores else top_genes
 
 
 def _get_de_genes_r_style(
