@@ -9,11 +9,13 @@ from scipy.sparse import csr_matrix, issparse
 
 from dotpy.preprocessing import (
     _default_k_heuristic,
+    _symmetric_pairs_matrix,
     check_subtype_consistency,
     kmeans_define_subtypes,
     predefined_subtypes,
     select_de_genes,
     setup_reference,
+    setup_spatial,
     summarize_subtypes,
 )
 
@@ -44,6 +46,38 @@ def _make_obs(subtype_sizes):
             majors.extend([major] * n)
             subtypes.extend([f"{major}_{i}"] * n)
     return pd.DataFrame({"major": majors, "subtype": subtypes})
+
+
+def _make_spatial_adata(n_spots, n_genes, seed=0):
+    X = _make_expression(n_spots, n_genes, seed=seed)
+    adata = AnnData(X=X, obs=pd.DataFrame(index=[str(i) for i in range(n_spots)]))
+    adata.var_names = [f"gene{i}" for i in range(n_genes)]
+    adata.obsm["spatial"] = np.random.default_rng(seed).uniform(0, 10, size=(n_spots, 2))
+    return adata
+
+
+def _make_clustered_spatial_adata(n_clusters, spots_per_cluster, n_genes=5, cluster_spacing=1000.0, jitter=0.3, seed=0):
+    """
+    Spots in tight, well-separated clusters. Every spot in a cluster shares
+    an identical expression profile (cosine similarity 1.0 to its
+    cluster-mates), so which pairs form is governed purely by spatial
+    radius, not by expression-threshold luck.
+    """
+    rng = np.random.default_rng(seed)
+    coords_parts = []
+    X_parts = []
+    for c in range(n_clusters):
+        anchor = np.array([c * cluster_spacing, 0.0])
+        coords_parts.append(anchor + rng.uniform(-jitter, jitter, size=(spots_per_cluster, 2)))
+        base = _make_expression(1, n_genes, seed=seed * 100 + c)
+        X_parts.append(np.repeat(base, spots_per_cluster, axis=0))
+    coords = np.vstack(coords_parts)
+    X = np.vstack(X_parts)
+    n_spots = X.shape[0]
+    adata = AnnData(X=X, obs=pd.DataFrame(index=[str(i) for i in range(n_spots)]))
+    adata.var_names = [f"gene{i}" for i in range(n_genes)]
+    adata.obsm["spatial"] = coords
+    return adata
 
 
 class TestCheckSubtypeConsistency:
@@ -987,3 +1021,207 @@ class TestSetupReference:
                 adata, cell_type_key="cell_type", subcluster_size=3, max_input_genes=100,
                 kws_kmeans={"subcluster_size": 5},
             )
+
+
+class TestSymmetricPairsMatrix:
+    def test_builds_symmetric_matrix_from_one_directional_edges(self):
+        i_idx = np.array([0, 1])
+        j_idx = np.array([1, 2])
+        weights = np.array([0.9, 0.7])
+        mat = _symmetric_pairs_matrix(i_idx, j_idx, weights, n=4).toarray()
+
+        expected = np.zeros((4, 4))
+        expected[0, 1] = expected[1, 0] = 0.9
+        expected[1, 2] = expected[2, 1] = 0.7
+        assert np.allclose(mat, expected)
+
+    def test_output_is_symmetric(self):
+        i_idx = np.array([0, 0, 2])
+        j_idx = np.array([1, 3, 3])
+        weights = np.array([0.5, 0.6, 0.7])
+        mat = _symmetric_pairs_matrix(i_idx, j_idx, weights, n=5).toarray()
+        assert np.allclose(mat, mat.T)
+
+    def test_unconnected_spot_stays_all_zero(self):
+        i_idx = np.array([0])
+        j_idx = np.array([1])
+        weights = np.array([1.0])
+        mat = _symmetric_pairs_matrix(i_idx, j_idx, weights, n=3).toarray()
+        assert np.allclose(mat[2, :], 0)
+        assert np.allclose(mat[:, 2], 0)
+
+
+class TestSetupSpatial:
+    def test_returns_anndata_with_expected_shape(self):
+        adata = _make_spatial_adata(15, 8, seed=40)
+        result = setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert isinstance(result, AnnData)
+        assert result.n_obs == 15
+        assert result.n_vars == 8
+
+    def test_obs_preserved_from_input(self):
+        adata = _make_spatial_adata(10, 5, seed=41)
+        adata.obs["region"] = ["x"] * 5 + ["y"] * 5
+        result = setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert list(result.obs["region"]) == ["x"] * 5 + ["y"] * 5
+
+    def test_obsm_spatial_holds_coordinates(self):
+        adata = _make_spatial_adata(10, 5, seed=42)
+        coords = adata.obsm["spatial"].copy()
+        result = setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert np.allclose(result.obsm["spatial"], coords)
+
+    def test_obsm_spatial_truncates_3d_to_2d(self):
+        adata = _make_spatial_adata(10, 5, seed=43)
+        coords_3d = np.hstack([adata.obsm["spatial"], np.zeros((10, 1))])
+        adata.obsm["spatial"] = coords_3d
+        result = setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert result.obsm["spatial"].shape == (10, 2)
+
+    def test_obsm_spatial_uses_fixed_key_regardless_of_input_spatial_key(self):
+        adata = _make_spatial_adata(10, 5, seed=44)
+        coords = adata.obsm.pop("spatial")
+        adata.obsm["xy"] = coords
+        result = setup_spatial(adata, spatial_key="xy", th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert "spatial" in result.obsm
+        assert np.allclose(result.obsm["spatial"], coords)
+
+    def test_gene_frequency_filter_reduces_gene_count(self):
+        n_spots = 20
+        X = np.zeros((n_spots, 3))
+        X[:, 0] = 5     # expressed in all spots -> freq 1.0, filtered out
+        X[:, 1] = 0     # never expressed -> freq 0.0, filtered out
+        X[:10, 2] = 5   # expressed in half -> freq 0.5, survives
+        adata = AnnData(X=X, obs=pd.DataFrame(index=[str(i) for i in range(n_spots)]))
+        adata.var_names = ["always", "never", "half"]
+        adata.obsm["spatial"] = np.random.default_rng(45).uniform(0, 10, size=(n_spots, 2))
+        result = setup_spatial(adata, th_spatial=0)
+        assert list(result.var_names) == ["half"]
+
+    def test_gene_filter_disabled_when_thresholds_span_full_range(self):
+        n_spots = 20
+        X = np.zeros((n_spots, 3))
+        X[:, 0] = 5
+        X[:, 1] = 0
+        X[:10, 2] = 5
+        adata = AnnData(X=X, obs=pd.DataFrame(index=[str(i) for i in range(n_spots)]))
+        adata.var_names = ["always", "never", "half"]
+        adata.obsm["spatial"] = np.random.default_rng(46).uniform(0, 10, size=(n_spots, 2))
+        result = setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert list(result.var_names) == ["always", "never", "half"]
+
+    def test_obsp_dot_spatial_pairs_present_when_neighbors_found(self):
+        adata = _make_clustered_spatial_adata(n_clusters=3, spots_per_cluster=3, seed=47)
+        result = setup_spatial(adata, radius=2.0, th_gene_low=0.0, th_gene_high=1.0)
+        assert "dot_spatial_pairs" in result.obsp
+        mat = result.obsp["dot_spatial_pairs"]
+        assert mat.shape == (9, 9)
+        assert mat.nnz > 0
+
+    def test_obsp_dot_spatial_pairs_symmetric(self):
+        adata = _make_clustered_spatial_adata(n_clusters=3, spots_per_cluster=3, seed=48)
+        result = setup_spatial(adata, radius=2.0, th_gene_low=0.0, th_gene_high=1.0)
+        mat = result.obsp["dot_spatial_pairs"]
+        assert np.allclose(mat.toarray(), mat.toarray().T)
+
+    def test_obsp_weights_are_cosine_similarities(self):
+        adata = _make_clustered_spatial_adata(n_clusters=3, spots_per_cluster=3, seed=49)
+        result = setup_spatial(adata, radius=2.0, th_gene_low=0.0, th_gene_high=1.0)
+        dense = result.obsp["dot_spatial_pairs"].toarray()
+        nonzero = dense[dense != 0]
+        assert nonzero.size > 0
+        # identical intra-cluster profiles -> cosine similarity exactly 1.0
+        assert np.allclose(nonzero, 1.0)
+
+    def test_obsp_dot_spatial_pairs_omitted_when_th_spatial_disabled(self):
+        adata = _make_clustered_spatial_adata(n_clusters=3, spots_per_cluster=3, seed=50)
+        result = setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert "dot_spatial_pairs" not in result.obsp
+
+    def test_obsp_dot_spatial_pairs_omitted_when_no_pairs_found(self):
+        adata = _make_clustered_spatial_adata(n_clusters=3, spots_per_cluster=3, seed=51)
+        result = setup_spatial(adata, th_spatial=1.5, th_gene_low=0.0, th_gene_high=1.0)
+        assert "dot_spatial_pairs" not in result.obsp
+
+    def test_radius_auto_estimates_from_data(self):
+        adata = _make_clustered_spatial_adata(n_clusters=2, spots_per_cluster=10, seed=52)
+        result = setup_spatial(adata, radius="auto", th_gene_low=0.0, th_gene_high=1.0)
+        assert "dot_spatial_pairs" in result.obsp
+
+    def test_radius_numeric_larger_finds_at_least_as_many_pairs(self):
+        n = 10
+        coords = np.column_stack([np.arange(n, dtype=float), np.zeros(n)])
+        base = _make_expression(1, 5, seed=53)
+        X = np.repeat(base, n, axis=0)
+        adata = AnnData(X=X, obs=pd.DataFrame(index=[str(i) for i in range(n)]))
+        adata.var_names = [f"gene{i}" for i in range(5)]
+        adata.obsm["spatial"] = coords
+
+        r_small = setup_spatial(adata, radius=1.5, th_gene_low=0.0, th_gene_high=1.0)
+        r_large = setup_spatial(adata, radius=3.5, th_gene_low=0.0, th_gene_high=1.0)
+        n_small = r_small.obsp["dot_spatial_pairs"].nnz if "dot_spatial_pairs" in r_small.obsp else 0
+        n_large = r_large.obsp["dot_spatial_pairs"].nnz if "dot_spatial_pairs" in r_large.obsp else 0
+        assert n_small > 0
+        assert n_large >= n_small
+
+    def test_missing_spatial_key_raises(self):
+        adata = AnnData(X=_make_expression(5, 4, seed=54), obs=pd.DataFrame(index=[str(i) for i in range(5)]))
+        with pytest.raises(ValueError, match="obsm"):
+            setup_spatial(adata)
+
+    def test_warn_mt_genes_warns_when_present(self):
+        adata = _make_spatial_adata(10, 5, seed=55)
+        genes = [f"gene{i}" for i in range(5)]
+        genes[0] = "MT-ND1"
+        adata.var_names = genes
+        with pytest.warns(UserWarning, match="MT-"):
+            setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+
+    def test_warn_mt_false_silences_warning(self, recwarn):
+        adata = _make_spatial_adata(10, 5, seed=56)
+        genes = [f"gene{i}" for i in range(5)]
+        genes[0] = "MT-ND1"
+        adata.var_names = genes
+        setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0, warn_mt=False)
+        assert len(recwarn) == 0
+
+    def test_copy_true_does_not_mutate_input(self):
+        adata = _make_spatial_adata(10, 5, seed=57)
+        X_before = adata.X.copy()
+        setup_spatial(adata, copy=True, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        assert np.allclose(adata.X, X_before)
+
+    def test_sparse_X_works_end_to_end(self):
+        adata_dense = _make_spatial_adata(10, 5, seed=58)
+        adata_sparse = adata_dense.copy()
+        adata_sparse.X = csr_matrix(adata_dense.X)
+        r_dense = setup_spatial(adata_dense, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        r_sparse = setup_spatial(adata_sparse, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0)
+        X_sparse_dense = r_sparse.X.toarray() if issparse(r_sparse.X) else r_sparse.X
+        assert np.allclose(r_dense.X, X_sparse_dense)
+
+    def test_verbose_prints_progress(self, capsys):
+        adata = _make_spatial_adata(10, 5, seed=59)
+        setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0, verbose=True)
+        out = capsys.readouterr().out
+        assert out != ""
+
+    def test_verbose_false_prints_nothing(self, capsys):
+        adata = _make_spatial_adata(10, 5, seed=60)
+        setup_spatial(adata, th_spatial=0, th_gene_low=0.0, th_gene_high=1.0, verbose=False)
+        out = capsys.readouterr().out
+        assert out == ""
+
+    def test_h5ad_round_trip_preserves_everything(self, tmp_path):
+        adata = _make_clustered_spatial_adata(n_clusters=3, spots_per_cluster=3, seed=61)
+        result = setup_spatial(adata, radius=2.0, th_gene_low=0.0, th_gene_high=1.0)
+        path = tmp_path / "spatial.h5ad"
+        result.write_h5ad(path)
+        loaded = sc.read_h5ad(path)
+
+        assert np.allclose(np.asarray(loaded.X), np.asarray(result.X))
+        assert list(loaded.var_names) == list(result.var_names)
+        assert np.allclose(loaded.obsm["spatial"], result.obsm["spatial"])
+        assert np.allclose(
+            loaded.obsp["dot_spatial_pairs"].toarray(), result.obsp["dot_spatial_pairs"].toarray()
+        )
