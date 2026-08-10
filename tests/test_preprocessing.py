@@ -10,6 +10,7 @@ from dotpy.preprocessing import (
     check_subtype_consistency,
     kmeans_define_subtypes,
     predefined_subtypes,
+    select_de_genes,
     summarize_subtypes,
 )
 
@@ -677,3 +678,90 @@ class TestSummarizeSubtypes:
         assert list(summary["hierarchy"].columns) == ["major", "meso", "fine"]
         assert summary["centroids"].shape[1] == 6
         assert sum(summary["ratios"].values()) == pytest.approx(1.0)
+
+
+class TestSelectDeGenes:
+    def test_selects_genes_with_known_differential_signal(self):
+        centroids = _make_expression(3, 20, seed=0)
+        centroids[0, :3] += 1000
+        genes = select_de_genes(centroids, max_genes=3)
+        assert set(genes.tolist()) == {0, 1, 2}
+
+    def test_passthrough_when_n_genes_leq_max_genes(self):
+        centroids = _make_expression(3, 5, seed=1)
+        genes = select_de_genes(centroids, max_genes=10)
+        assert list(genes) == list(range(5))
+
+    def test_passthrough_return_scores_is_none(self):
+        centroids = _make_expression(3, 5, seed=2)
+        genes, scores = select_de_genes(centroids, max_genes=10, return_scores=True)
+        assert list(genes) == list(range(5))
+        assert scores is None
+
+    def test_return_scores_matches_selected_genes(self):
+        centroids = _make_expression(4, 30, seed=3)
+        genes, scores = select_de_genes(centroids, max_genes=8, return_scores=True)
+        assert scores.shape == (4, 30)
+        expected_genes = np.argsort(scores.min(axis=0))[:8]
+        assert np.array_equal(genes, expected_genes)
+
+    def test_custom_callable_is_used(self):
+        centroids = _make_expression(3, 20, seed=4)
+
+        def force_gene_5_most_distinctive(c):
+            scores = np.ones_like(c)
+            scores[:, 5] = 0.0
+            return scores
+
+        genes = select_de_genes(centroids, max_genes=3, method=force_gene_5_most_distinctive)
+        assert 5 in genes
+
+    def test_custom_callable_receives_dense_array(self):
+        centroids_dense = _make_expression(3, 20, seed=5)
+        centroids_sparse = csr_matrix(centroids_dense)
+        received = {}
+
+        def probe(c):
+            received["is_sparse"] = issparse(c)
+            received["shape"] = c.shape
+            return _make_expression(*c.shape, seed=6)
+
+        select_de_genes(centroids_sparse, max_genes=3, method=probe)
+        assert received["is_sparse"] is False
+        assert received["shape"] == (3, 20)
+
+    def test_custom_callable_not_called_in_passthrough(self):
+        centroids = _make_expression(3, 5, seed=7)
+        calls = []
+
+        def probe(c):
+            calls.append(c)
+            return np.zeros_like(c)
+
+        select_de_genes(centroids, max_genes=10, method=probe)
+        assert len(calls) == 0
+
+    def test_unknown_method_raises(self):
+        centroids = _make_expression(3, 20, seed=8)
+        with pytest.raises(ValueError, match="Unknown method"):
+            select_de_genes(centroids, max_genes=3, method="bogus")
+
+    def test_sparse_and_dense_agree(self):
+        centroids_dense = _make_expression(4, 30, seed=9)
+        centroids_sparse = csr_matrix(centroids_dense)
+        genes_dense = select_de_genes(centroids_dense, max_genes=8)
+        genes_sparse = select_de_genes(centroids_sparse, max_genes=8)
+        assert np.array_equal(genes_dense, genes_sparse)
+
+    def test_verbose_prints_summary(self, capsys):
+        centroids = _make_expression(3, 20, seed=10)
+        select_de_genes(centroids, max_genes=5, verbose=True)
+        out = capsys.readouterr().out
+        assert "Computing gene scores" in out
+        assert "Selected 5 DE genes" in out
+
+    def test_verbose_false_prints_nothing(self, capsys):
+        centroids = _make_expression(3, 20, seed=11)
+        select_de_genes(centroids, max_genes=5, verbose=False)
+        out = capsys.readouterr().out
+        assert out == ""
