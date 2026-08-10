@@ -1,12 +1,77 @@
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn.functional as F
-from typing import Optional, Dict
-from scipy.sparse import issparse
+import warnings
+from typing import Optional, Dict, Union
+from anndata import AnnData
+from scipy.sparse import issparse, triu
 from scipy import linalg as sp_linalg
 import time
 import pickle
 from pathlib import Path
+
+from ._exceptions import find_stack_level
+from .preprocessing import _symmetric_pairs_matrix
+
+
+def _ref_to_anndata(ref: Union[Dict, AnnData]) -> AnnData:
+    """Accept the legacy dict shape or a real AnnData; normalize to AnnData."""
+    if isinstance(ref, AnnData):
+        return ref
+    if not isinstance(ref, dict):
+        raise TypeError(f"ref must be a dict or AnnData, got {type(ref).__name__}")
+
+    warnings.warn(
+        "Passing a dict for ref is deprecated, pass the AnnData returned by "
+        "setup_reference() instead.",
+        FutureWarning,
+        stacklevel=find_stack_level(),
+    )
+    clusters = ref['clusters']
+    major = np.empty(ref['X_sparse'].shape[0], dtype=object)
+    for ct, idx in clusters.items():
+        major[np.asarray(idx)] = ct
+    obs = pd.DataFrame({'major': major})
+    obs.index = obs.index.astype(str)
+    var = pd.DataFrame(index=np.asarray(ref['genes']))
+    adata = AnnData(X=ref['X_sparse'], obs=obs, var=var)
+    adata.uns['ratios'] = ref['ratios']
+    adata.uns['level_keys'] = ['major']
+    return adata
+
+
+def _spatial_to_anndata(spatial: Union[Dict, AnnData]) -> AnnData:
+    """Accept the legacy dict shape or a real AnnData; normalize to AnnData."""
+    if isinstance(spatial, AnnData):
+        return spatial
+    if not isinstance(spatial, dict):
+        raise TypeError(f"spatial must be a dict or AnnData, got {type(spatial).__name__}")
+
+    warnings.warn(
+        "Passing a dict for spatial is deprecated, pass the AnnData returned "
+        "by setup_spatial() instead.",
+        FutureWarning,
+        stacklevel=find_stack_level(),
+    )
+    n_spots = spatial['X_sparse'].shape[0]
+    obs = pd.DataFrame(index=[str(i) for i in range(n_spots)])
+    var = pd.DataFrame(index=np.asarray(spatial['genes']))
+    adata = AnnData(X=spatial['X_sparse'], obs=obs, var=var)
+    adata.obsm['spatial'] = np.asarray(spatial['coords'])
+
+    pairs = spatial.get('pairs')
+    if pairs is not None:
+        adata.obsp['dot_spatial_pairs'] = _symmetric_pairs_matrix(
+            np.asarray(pairs['i']), np.asarray(pairs['j']), np.asarray(pairs['w']), n=n_spots
+        )
+    return adata
+
+
+def _coarsest_clusters(ref: AnnData) -> Dict[str, np.ndarray]:
+    """Major type -> positional row indices, derived from ref's coarsest hierarchy level."""
+    labels = ref.obs[ref.uns['level_keys'][0]].values
+    return {ct: np.where(labels == ct)[0] for ct in pd.unique(labels)}
 
 
 class DOT:
@@ -14,18 +79,36 @@ class DOT:
 
     def __init__(
         self,
-        spatial: Dict,
-        ref: Dict,
+        spatial: Union[Dict, AnnData],
+        ref: Union[Dict, AnnData],
         ls_solution: bool = True,
         batch_size: int = 500,
         device: Optional[str] = None,
     ):
+        """
+        Parameters
+        ----------
+        spatial, ref : Dict or AnnData
+            Output AnnData of setup_spatial() / setup_reference(). Dict is the
+            legacy shape and still supported, but deprecated.
+        ls_solution : bool
+            Use ridge-regularised least-squares initialisation (recommended).
+        batch_size : int
+            Batch size for GPU processing.
+        device : str, optional
+            'cuda' or 'cpu'.
+        """
+        ref = _ref_to_anndata(ref)
+        spatial = _spatial_to_anndata(spatial)
+
         # --- Gene alignment ---
-        spatial_genes = np.asarray(spatial['genes'])
-        ref_genes = np.asarray(ref['genes'])
+        spatial_genes = np.asarray(spatial.var_names)
+        ref_genes = np.asarray(ref.var_names)
         common_genes = np.intersect1d(spatial_genes, ref_genes)
         if len(common_genes) == 0:
             raise ValueError("No common genes found between spatial and reference data")
+        else:
+            print(f"{len(common_genes)} genes overlap between reference and spatial data")
 
         # Index both matrices in the same explicit order so columns correspond.
         sp_lookup = {gene: i for i, gene in enumerate(spatial_genes)}
@@ -33,27 +116,9 @@ class DOT:
         sp_idx = np.fromiter((sp_lookup[g] for g in common_genes), dtype=np.int64)
         rf_idx = np.fromiter((rf_lookup[g] for g in common_genes), dtype=np.int64)
 
-        X_sp = spatial['X_sparse'][:, sp_idx] if issparse(spatial['X_sparse']) \
-            else spatial['X_sparse'][:, sp_idx]
-        X_rf = ref['X_sparse'][:, rf_idx] if issparse(ref['X_sparse']) \
-            else ref['X_sparse'][:, rf_idx]
-
-        self.spatial = {
-            'X_sparse': X_sp,
-            'coords': spatial['coords'],
-            'genes': common_genes,
-            'device': device or 'cpu',
-        }
-        if 'pairs' in spatial:
-            self.spatial['pairs'] = spatial['pairs']
-
-        self.ref = {
-            'X_sparse': X_rf,
-            'clusters': ref['clusters'],
-            'ratios': ref['ratios'],
-            'genes': common_genes,
-            'device': device or 'cpu',
-        }
+        self.spatial = spatial[:, sp_idx].copy()
+        self.ref = ref[:, rf_idx].copy()
+        self.device = device or 'cpu'
 
         self.batch_size = batch_size
         self.solution = None
@@ -68,8 +133,8 @@ class DOT:
     # ------------------------------------------------------------------
     def _ls_solution(self, lambda_ridge: float = 100.0) -> np.ndarray:
         """Ridge-regularised LS init.  Exploits sparsity when possible."""
-        X_ref = self.ref['X_sparse']
-        X_sp = self.spatial['X_sparse']
+        X_ref = self.ref.X
+        X_sp = self.spatial.X
 
         if issparse(X_ref):
             X_ref_d = X_ref.toarray().astype(np.float32)
@@ -168,7 +233,7 @@ class DOT:
         checkpoint_dir, checkpoint_freq, start_iteration,
         use_mixed_precision=False,
     ):
-        device_str = self.ref['device']
+        device_str = self.device
         use_gpu = device_str == 'cuda' and torch.cuda.is_available()
         device = torch.device(device_str if use_gpu else 'cpu')
 
@@ -180,26 +245,27 @@ class DOT:
         # ============================================================
         # 1. Prepare data on CPU
         # ============================================================
-        X_ref_np = self.ref['X_sparse'].toarray().astype(np.float32) \
-            if issparse(self.ref['X_sparse']) else np.asarray(self.ref['X_sparse'], dtype=np.float32)
-        X_sp_np = self.spatial['X_sparse'].toarray().astype(np.float32) \
-            if issparse(self.spatial['X_sparse']) else np.asarray(self.spatial['X_sparse'], dtype=np.float32)
+        X_ref_np = self.ref.X.toarray().astype(np.float32) \
+            if issparse(self.ref.X) else np.asarray(self.ref.X, dtype=np.float32)
+        X_sp_np = self.spatial.X.toarray().astype(np.float32) \
+            if issparse(self.spatial.X) else np.asarray(self.spatial.X, dtype=np.float32)
 
         S, G = X_sp_np.shape
         C = X_ref_np.shape[0]
 
-        cell_types = list(self.ref['clusters'].keys())
+        clusters = _coarsest_clusters(self.ref)
+        cell_types = list(clusters.keys())
         K = len(cell_types)
 
         # Cluster → major type mapping (vectorised)
         cluster_to_major = np.zeros(C, dtype=np.int64)
         cluster_indices_list = []            # list of np arrays per major type
         for k, ct in enumerate(cell_types):
-            idx = np.asarray(self.ref['clusters'][ct])
+            idx = np.asarray(clusters[ct])
             cluster_to_major[idx] = k
             cluster_indices_list.append(idx)
 
-        sc_ratios = np.array([self.ref['ratios'][ct] for ct in cell_types], dtype=np.float32)
+        sc_ratios = np.array([self.ref.uns['ratios'][ct] for ct in cell_types], dtype=np.float32)
         sc_ratios /= sc_ratios.sum()
 
         r_st = np.full(S, 0.9 * min_size + 0.1 * max_size, dtype=np.float32)
@@ -214,12 +280,13 @@ class DOT:
         l_i = inner[1]
         l_sp = l_i * sparsity_coef / max_size
 
-        has_pairs = 'pairs' in self.spatial and self.spatial['pairs'] is not None
+        has_pairs = 'dot_spatial_pairs' in self.spatial.obsp
         if has_pairs:
-            l_s = inner[3] * S / (max_size * len(self.spatial['pairs']['i']))
-            pairs_i_np = self.spatial['pairs']['i'].astype(np.int64)
-            pairs_j_np = self.spatial['pairs']['j'].astype(np.int64)
-            pairs_w_np = self.spatial['pairs']['w'].astype(np.float32)
+            pairs_mat = triu(self.spatial.obsp['dot_spatial_pairs'], k=1).tocoo()
+            pairs_i_np = pairs_mat.row.astype(np.int64)
+            pairs_j_np = pairs_mat.col.astype(np.int64)
+            pairs_w_np = pairs_mat.data.astype(np.float32)
+            l_s = inner[3] * S / (max_size * len(pairs_i_np))
         else:
             l_s = 0.0
 
@@ -597,7 +664,7 @@ class DOT:
         return w
 
     def get_cell_types(self) -> list:
-        return list(self.ref['clusters'].keys())
+        return list(_coarsest_clusters(self.ref).keys())
 
 
 # ======================================================================
