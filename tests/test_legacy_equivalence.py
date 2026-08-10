@@ -8,7 +8,9 @@ against once that function is removed.
 """
 
 import numpy as np
+import pandas as pd
 import pytest
+from anndata import AnnData
 from scipy.sparse import csr_matrix, issparse
 
 from dotpy.preprocessing import (
@@ -17,6 +19,7 @@ from dotpy.preprocessing import (
     _get_de_genes_r_style,
     kmeans_define_subtypes,
     select_de_genes,
+    setup_reference,
     summarize_subtypes,
 )
 
@@ -188,3 +191,87 @@ class TestSelectDeGenesMatchesLegacy:
         old = _get_de_genes_r_style(centroids_sparse, max_genes=10)
         new = select_de_genes(centroids_sparse, max_genes=10, method="logfc_rank")
         assert np.array_equal(old, new)
+
+
+def _old_setup_reference(adata, cell_type_key, subcluster_size=10, max_genes=5000, th_inner_logfold=0.75, random_state=0):
+    # Reconstructs the pre-refactor setup_reference()'s core computation
+    # (aggregation + DE gene selection + dict assembly) directly from the
+    # still-present legacy building blocks, for comparison against the
+    # real, current setup_reference().
+    X = adata.X
+    annotations = adata.obs[cell_type_key].values.astype(str)
+    genes = adata.var_names.values
+
+    ref_agg = _aggregate_reference(
+        X=X, annotations=annotations, cluster_size=subcluster_size,
+        th_inner_logfold=th_inner_logfold, random_state=random_state,
+    )
+    de_genes = _get_de_genes_r_style(centroids=ref_agg['sub_centroids'], max_genes=max_genes)
+    X_subset = ref_agg['sub_centroids'][:, de_genes]
+    return {
+        'X_sparse': X_subset,
+        'clusters': ref_agg['clusters'],
+        'ratios': ref_agg['major_ratios'],
+        'genes': genes[de_genes],
+    }
+
+
+def _make_ref_adata(X, cell_type):
+    obs = pd.DataFrame({"cell_type": cell_type})
+    var = pd.DataFrame(index=[f"gene{i}" for i in range(X.shape[1])])
+    return AnnData(X=X, obs=obs, var=var)
+
+
+class TestSetupReferenceMatchesLegacy:
+    def test_basic_equivalence(self):
+        X = _make_expression(600, 20, seed=300)
+        adata = _make_ref_adata(X, ["A"] * 300 + ["B"] * 300)
+
+        old = _old_setup_reference(adata, "cell_type", subcluster_size=5, random_state=0)
+        new = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=5, random_state=0, max_input_genes=100,
+        )
+
+        assert set(old["ratios"].keys()) == set(new.uns["ratios"].keys())
+        for ct in old["ratios"]:
+            assert old["ratios"][ct] == pytest.approx(new.uns["ratios"][ct])
+
+        coarsest_key = new.obs.columns[0]
+        for ct in old["clusters"]:
+            old_count = len(old["clusters"][ct])
+            new_count = int((new.obs[coarsest_key] == ct).sum())
+            assert old_count == new_count
+
+        assert list(old["genes"]) == list(new.var_names)
+        _assert_centroids_match(old["X_sparse"], new.X)
+
+    def test_max_genes_threading_equivalence(self):
+        X_a = _make_expression(100, 600, seed=301)
+        X_a[:, :50] += 20
+        X_b = _make_expression(100, 600, seed=302)
+        X = np.vstack([X_a, X_b])
+        adata = _make_ref_adata(X, ["A"] * 100 + ["B"] * 100)
+
+        old = _old_setup_reference(adata, "cell_type", subcluster_size=5, max_genes=50, random_state=0)
+        new = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=5, max_genes=50,
+            random_state=0, max_input_genes=1000,
+        )
+
+        assert len(old["genes"]) == 50
+        assert new.shape[1] == 50
+        assert list(old["genes"]) == list(new.var_names)
+        _assert_centroids_match(old["X_sparse"], new.X)
+
+    def test_sparse_X_equivalence(self):
+        X_dense = _make_expression(300, 20, seed=303)
+        X_sparse = csr_matrix(X_dense)
+        adata = _make_ref_adata(X_sparse, ["A"] * 150 + ["B"] * 150)
+
+        old = _old_setup_reference(adata, "cell_type", subcluster_size=4, random_state=0)
+        new = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=4, random_state=0, max_input_genes=100,
+        )
+
+        assert list(old["genes"]) == list(new.var_names)
+        _assert_centroids_match(old["X_sparse"], new.X)
