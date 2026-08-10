@@ -1,11 +1,10 @@
 """
-Equivalence tests between the legacy _aggregate_reference and the new
-kmeans_define_subtypes + summarize_subtypes composition.
+Equivalence tests between legacy internals and their public
+replacements.
 
-Temporary: this file exists only to verify the refactor preserves
-_aggregate_reference's behavior. Delete it alongside _aggregate_reference
-once that function is removed, since at that point there is nothing left
-to compare against.
+Temporary: this file exists only to verify the refactor preserves prior
+behavior. Delete each class alongside the legacy function it compares
+against once that function is removed.
 """
 
 import numpy as np
@@ -15,7 +14,9 @@ from scipy.sparse import csr_matrix, issparse
 from dotpy.preprocessing import (
     _aggregate_reference,
     _default_k_heuristic,
+    _get_de_genes_r_style,
     kmeans_define_subtypes,
+    select_de_genes,
     summarize_subtypes,
 )
 
@@ -166,3 +167,24 @@ class TestKmeansPipelineMatchesLegacyAggregateReference:
             new_count = int((new["hierarchy"]["major"] == ct).sum())
             assert old_count == new_count
         _assert_centroids_match(old["sub_centroids"], new["centroids"])
+
+
+class TestSelectDeGenesMatchesLegacy:
+    def test_real_ranking_case_matches_dense(self):
+        centroids = _make_expression(6, 50, seed=200)
+        old = _get_de_genes_r_style(centroids, max_genes=10)
+        new = select_de_genes(centroids, max_genes=10, method="logfc_rank")
+        assert np.array_equal(old, new)
+
+    def test_passthrough_case_matches(self):
+        centroids = _make_expression(6, 8, seed=201)
+        old = _get_de_genes_r_style(centroids, max_genes=10)
+        new = select_de_genes(centroids, max_genes=10, method="logfc_rank")
+        assert np.array_equal(old, new)
+
+    def test_real_ranking_case_matches_sparse(self):
+        centroids_dense = _make_expression(6, 50, seed=202)
+        centroids_sparse = csr_matrix(centroids_dense)
+        old = _get_de_genes_r_style(centroids_sparse, max_genes=10)
+        new = select_de_genes(centroids_sparse, max_genes=10, method="logfc_rank")
+        assert np.array_equal(old, new)
