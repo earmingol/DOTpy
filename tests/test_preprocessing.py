@@ -791,6 +791,7 @@ class TestSetupReference:
         assert list(result.obs_names) == list(result.obs["subtype"])
         assert set(result.uns["ratios"].keys()) == {"T0", "T1"}
         assert sum(result.uns["ratios"].values()) == pytest.approx(1.0)
+        assert list(result.uns["level_keys"]) == ["cell_type", "subtype"]
 
     def test_string_and_single_element_list_are_equivalent(self):
         obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
@@ -818,6 +819,7 @@ class TestSetupReference:
         assert list(result.obs.columns) == ["major", "subtype"]
         assert set(result.obs["subtype"]) == {"T0_0", "T0_1", "T1_0", "T1_1"}
         assert list(result.obs_names) == list(result.obs["subtype"])
+        assert list(result.uns["level_keys"]) == ["major", "subtype"]
         assert len(recwarn) == 0
 
     def test_predefined_path_three_levels(self, recwarn):
@@ -836,6 +838,7 @@ class TestSetupReference:
         )
         assert list(result.obs.columns) == ["cell_type", "meso", "fine"]
         assert list(result.obs_names) == list(result.obs["fine"])
+        assert list(result.uns["level_keys"]) == ["cell_type", "meso", "fine"]
         assert len(recwarn) == 0
 
     def test_max_genes_limits_output_gene_count(self):
@@ -932,6 +935,7 @@ class TestSetupReference:
         assert list(loaded.var_names) == list(result.var_names)
         assert np.allclose(np.asarray(loaded.X), np.asarray(result.X))
         assert loaded.uns["ratios"] == result.uns["ratios"]
+        assert list(loaded.uns["level_keys"]) == list(result.uns["level_keys"])
 
     def test_subcluster_size_affects_output_subtype_count(self):
         obs = pd.DataFrame({"cell_type": ["T0"] * 300})

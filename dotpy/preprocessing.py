@@ -1107,8 +1107,11 @@ def setup_reference(
     AnnData
         One row per subtype centroid. X holds the centroid x DE-gene
         matrix, obs holds the subtype hierarchy (one column per level,
-        coarsest to finest), var_names holds the DE genes, and
-        uns['ratios'] holds each coarsest-level group's cell fraction.
+        coarsest to finest), var_names holds the DE genes, uns['ratios']
+        holds each coarsest-level group's cell fraction, and
+        uns['level_keys'] holds obs's hierarchy column names in the same
+        coarsest-to-finest order (an explicit record of the order, since
+        obs itself may later gain unrelated columns from other tools).
     """
     if verbose:
         print("=" * 60)
@@ -1183,6 +1186,7 @@ def setup_reference(
     if de_scores is not None:
         ref_adata.uns['de_scores'] = de_scores
     ref_adata.uns['ratios'] = summary['ratios']
+    ref_adata.uns['level_keys'] = list(obs.columns)
 
     if verbose:
         print(f"\n{'=' * 60}")
