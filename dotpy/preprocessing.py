@@ -1004,6 +1004,25 @@ def _validate_spatial_input(
         _warn_mt_genes(adata, context="the spatial similarity computation")
 
 
+def _symmetric_pairs_matrix(
+    i_idx: np.ndarray,
+    j_idx: np.ndarray,
+    weights: np.ndarray,
+    n: int,
+) -> csr_matrix:
+    """
+    Build a symmetric spot-by-spot sparse matrix from a one-directional
+    edge list (each pair listed once, with i_idx < j_idx).
+    """
+    return csr_matrix(
+        (
+            np.concatenate([weights, weights]),
+            (np.concatenate([i_idx, j_idx]), np.concatenate([j_idx, i_idx])),
+        ),
+        shape=(n, n),
+    )
+
+
 def setup_spatial(
     adata: AnnData,
     spatial_key: str = 'spatial',
@@ -1015,7 +1034,7 @@ def setup_spatial(
     radius: str = 'auto',
     verbose: bool = False,
     copy: bool = True
-) -> Dict:
+) -> AnnData:
     """
     Process spatial transcriptomics data.
 
@@ -1045,8 +1064,16 @@ def setup_spatial(
 
     Returns
     -------
-    dict
-        'X_sparse', 'coords', 'genes', 'pairs' (if th_spatial > 0)
+    AnnData
+        Same spots as adata (X and var_names reflect gene-frequency
+        filtering; obs is preserved from the input). obsm['spatial'] holds
+        the 2D coordinates. obsp['dot_spatial_pairs'] holds the
+        spot-neighbor graph as a symmetric sparse matrix of
+        cosine-similarity edge weights, present only if any pairs were
+        found. Not named obsp['spatial_connectivities'] deliberately --
+        unlike squidpy's slot of that name, these weights come from
+        gene-expression similarity within a spatial radius, not from
+        spatial distance alone.
     """
     if copy:
         adata = adata.copy()
@@ -1056,6 +1083,7 @@ def setup_spatial(
     coords = np.asarray(adata.obsm[spatial_key])
     if coords.shape[1] > 2:
         coords = coords[:, :2]
+    adata.obsm['spatial'] = coords
 
     if verbose:
         print(f"Processing spatial data: {adata.shape}")
@@ -1071,13 +1099,6 @@ def setup_spatial(
             print(f"Filtered to {adata.shape[1]} genes")
 
     X = adata.X
-    genes = adata.var_names.values
-
-    result = {
-        'X_sparse': X,
-        'coords': coords,
-        'genes': genes
-    }
 
     # Spatial pairs
     if th_spatial > 0:
@@ -1195,12 +1216,9 @@ def setup_spatial(
                 if verbose:
                     print(f"Found {len(i_idx)} spatial pairs")
 
-                # Return as dict
-                result['pairs'] = {
-                    'i': i_idx,
-                    'j': j_idx,
-                    'w': weights
-                }
+                adata.obsp['dot_spatial_pairs'] = _symmetric_pairs_matrix(
+                    i_idx, j_idx, weights, n=coords.shape[0]
+                )
             elif verbose:
                 print("No spatial pairs found")
         elif verbose:
@@ -1211,4 +1229,4 @@ def setup_spatial(
         if issparse(X):
             print(f"Sparsity: {1 - X.nnz / (X.shape[0] * X.shape[1]):.2%}")
 
-    return result
+    return adata
