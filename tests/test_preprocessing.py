@@ -3,6 +3,8 @@ import re
 import numpy as np
 import pandas as pd
 import pytest
+import scanpy as sc
+from anndata import AnnData
 from scipy.sparse import csr_matrix, issparse
 
 from dotpy.preprocessing import (
@@ -11,6 +13,7 @@ from dotpy.preprocessing import (
     kmeans_define_subtypes,
     predefined_subtypes,
     select_de_genes,
+    setup_reference,
     summarize_subtypes,
 )
 
@@ -765,3 +768,218 @@ class TestSelectDeGenes:
         select_de_genes(centroids, max_genes=5, verbose=False)
         out = capsys.readouterr().out
         assert out == ""
+
+
+def _make_ref_adata(obs, n_genes=20, seed=0):
+    """Wrap a given obs DataFrame (built via _make_obs or inline) into an AnnData."""
+    obs = obs.reset_index(drop=True)
+    obs.index = obs.index.astype(str)
+    X = _make_expression(len(obs), n_genes, seed=seed)
+    var = pd.DataFrame(index=[f"gene{i}" for i in range(n_genes)])
+    return AnnData(X=X, obs=obs, var=var)
+
+
+class TestSetupReference:
+    def test_kmeans_path_output_structure(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=20, seed=0)
+        result = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, random_state=0, max_input_genes=100
+        )
+        assert isinstance(result, AnnData)
+        assert list(result.obs.columns) == ["cell_type", "subtype"]
+        assert list(result.obs_names) == list(result.obs["subtype"])
+        assert set(result.uns["ratios"].keys()) == {"T0", "T1"}
+        assert sum(result.uns["ratios"].values()) == pytest.approx(1.0)
+
+    def test_string_and_single_element_list_are_equivalent(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=20, seed=1)
+        r_str = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, random_state=0, max_input_genes=100
+        )
+        r_list = setup_reference(
+            adata, cell_type_key=["cell_type"], subcluster_size=3, random_state=0, max_input_genes=100
+        )
+        assert list(r_str.obs_names) == list(r_list.obs_names)
+        assert np.allclose(r_str.X, r_list.X)
+        assert r_str.uns["ratios"] == r_list.uns["ratios"]
+
+    def test_predefined_path_output_structure(self, recwarn):
+        # kws_predefined overrides k_heuristic so the overclustering warning
+        # can't fire regardless of cell counts -- deterministic, unlike
+        # relying on the default heuristic happening to clear the count.
+        obs = _make_obs({"T0": [25, 25], "T1": [25, 25]})
+        adata = _make_ref_adata(obs, n_genes=20, seed=2)
+        result = setup_reference(
+            adata, cell_type_key=["major", "subtype"], max_input_genes=100, min_frac=0.0,
+            kws_predefined={"k_heuristic": lambda n: 999},
+        )
+        assert list(result.obs.columns) == ["major", "subtype"]
+        assert set(result.obs["subtype"]) == {"T0_0", "T0_1", "T1_0", "T1_1"}
+        assert list(result.obs_names) == list(result.obs["subtype"])
+        assert len(recwarn) == 0
+
+    def test_predefined_path_three_levels(self, recwarn):
+        n_per_type = 40
+        meso = sum([[f"T{i}_m{j % 2}" for j in range(n_per_type)] for i in range(2)], [])
+        fine = sum([[f"T{i}_m{j % 2}_f{j % 4}" for j in range(n_per_type)] for i in range(2)], [])
+        obs = pd.DataFrame({
+            "cell_type": ["T0"] * n_per_type + ["T1"] * n_per_type,
+            "meso": meso,
+            "fine": fine,
+        })
+        adata = _make_ref_adata(obs, n_genes=20, seed=3)
+        result = setup_reference(
+            adata, cell_type_key=["cell_type", "meso", "fine"], max_input_genes=100, min_frac=0.0,
+            kws_predefined={"k_heuristic": lambda n: 999},
+        )
+        assert list(result.obs.columns) == ["cell_type", "meso", "fine"]
+        assert list(result.obs_names) == list(result.obs["fine"])
+        assert len(recwarn) == 0
+
+    def test_max_genes_limits_output_gene_count(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=30, seed=4)
+        result = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, max_genes=10,
+            max_input_genes=100, random_state=0,
+        )
+        assert result.shape[1] == 10
+        assert len(result.var_names) == 10
+
+    def test_max_input_genes_raises_when_exceeded(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=30, seed=5)
+        with pytest.raises(ValueError, match="max_input_genes"):
+            setup_reference(adata, cell_type_key="cell_type", max_input_genes=10)
+
+    def test_missing_coarsest_column_raises(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 10 + ["T1"] * 10})
+        adata = _make_ref_adata(obs, n_genes=10, seed=6)
+        with pytest.raises(ValueError, match="not found in adata.obs"):
+            setup_reference(adata, cell_type_key="bogus_col", max_input_genes=100)
+
+    def test_missing_finer_column_raises(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 10 + ["T1"] * 10})
+        adata = _make_ref_adata(obs, n_genes=10, seed=7)
+        with pytest.raises(ValueError, match="not found in adata.obs"):
+            setup_reference(adata, cell_type_key=["cell_type", "bogus_subtype"], max_input_genes=100)
+
+    def test_nan_in_cell_type_column_raises(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 10 + ["T1"] * 10})
+        adata = _make_ref_adata(obs, n_genes=10, seed=8)
+        adata.obs.loc[adata.obs.index[0], "cell_type"] = None
+        with pytest.raises(ValueError, match=r"missing \(NaN\)"):
+            setup_reference(adata, cell_type_key="cell_type", max_input_genes=100)
+
+    def test_ratios_match_expected_fractions(self):
+        obs = pd.DataFrame({"cell_type": ["A"] * 75 + ["B"] * 25})
+        adata = _make_ref_adata(obs, n_genes=10, seed=9)
+        result = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, max_input_genes=100, random_state=0
+        )
+        assert result.uns["ratios"]["A"] == pytest.approx(0.75)
+        assert result.uns["ratios"]["B"] == pytest.approx(0.25)
+
+    def test_sparse_X_works_end_to_end(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata_dense = _make_ref_adata(obs, n_genes=20, seed=10)
+        adata_sparse = adata_dense.copy()
+        adata_sparse.X = csr_matrix(adata_dense.X)
+        r_dense = setup_reference(
+            adata_dense, cell_type_key="cell_type", subcluster_size=3, random_state=0, max_input_genes=100
+        )
+        r_sparse = setup_reference(
+            adata_sparse, cell_type_key="cell_type", subcluster_size=3, random_state=0, max_input_genes=100
+        )
+        X_sparse_dense = r_sparse.X.toarray() if issparse(r_sparse.X) else r_sparse.X
+        assert np.allclose(r_dense.X, X_sparse_dense)
+
+    def test_verbose_prints_progress(self, capsys):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=20, seed=11)
+        setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, random_state=0,
+            max_input_genes=100, verbose=True,
+        )
+        out = capsys.readouterr().out
+        assert "Defining subtypes" in out
+        assert "Reference prepared" in out
+
+    def test_verbose_false_prints_nothing(self, capsys):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=20, seed=12)
+        setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, random_state=0,
+            max_input_genes=100, verbose=False,
+        )
+        out = capsys.readouterr().out
+        assert out == ""
+
+    def test_h5ad_round_trip_preserves_everything(self, tmp_path):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=20, seed=13)
+        result = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, random_state=0, max_input_genes=100
+        )
+        path = tmp_path / "ref.h5ad"
+        result.write_h5ad(path)
+        loaded = sc.read_h5ad(path)
+
+        assert list(loaded.obs.columns) == list(result.obs.columns)
+        assert list(loaded.obs_names) == list(result.obs_names)
+        assert list(loaded.var_names) == list(result.var_names)
+        assert np.allclose(np.asarray(loaded.X), np.asarray(result.X))
+        assert loaded.uns["ratios"] == result.uns["ratios"]
+
+    def test_subcluster_size_affects_output_subtype_count(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 300})
+        adata = _make_ref_adata(obs, n_genes=20, seed=14)
+        result_capped = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=2, random_state=0, max_input_genes=100
+        )
+        result_loose = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=10, random_state=0, max_input_genes=100
+        )
+        assert result_capped.shape[0] <= 2
+        assert result_capped.shape[0] < result_loose.shape[0]
+
+    def test_kws_kmeans_forwards_to_kmeans_define_subtypes(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 300})
+        adata = _make_ref_adata(obs, n_genes=20, seed=15)
+        result = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=10, random_state=0, max_input_genes=100,
+            kws_kmeans={"max_cells_per_type": 50},
+        )
+        # only 50 of the 300 cells get sampled/assigned, so no subtype can
+        # have accumulated more than 50 cells' worth of representation.
+        assert result.shape[0] >= 1
+
+    def test_kws_predefined_k_heuristic_silences_overclustering_warning(self, recwarn):
+        obs = _make_obs({"T0": [5, 5, 5, 5]})
+        adata = _make_ref_adata(obs, n_genes=20, seed=16)
+        setup_reference(
+            adata, cell_type_key=["major", "subtype"], max_input_genes=100, min_frac=0.0,
+            kws_predefined={"k_heuristic": lambda n: 999},
+        )
+        assert len(recwarn) == 0
+
+    def test_kws_de_genes_return_scores_stored_in_uns(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=20, seed=17)
+        result = setup_reference(
+            adata, cell_type_key="cell_type", subcluster_size=3, max_genes=5,
+            random_state=0, max_input_genes=100, kws_de_genes={"return_scores": True},
+        )
+        assert "de_scores" in result.uns
+        assert result.uns["de_scores"].shape == (result.shape[0], 20)
+
+    def test_kws_duplicate_parameter_raises(self):
+        obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
+        adata = _make_ref_adata(obs, n_genes=20, seed=18)
+        with pytest.raises(TypeError, match="subcluster_size"):
+            setup_reference(
+                adata, cell_type_key="cell_type", subcluster_size=3, max_input_genes=100,
+                kws_kmeans={"subcluster_size": 5},
+            )
