@@ -168,8 +168,7 @@ def _resolve_lambdas(
     forced to 0 (with a warning) if it would otherwise be nonzero despite
     no spatial pairs existing, so opt_config['lambdas'] stays truthful
     regardless of whether that came from the weight-derived default or an
-    explicit override. Shared by DOT.__init__() and set_config(), since
-    both need to redo this same resolution whenever weights/lambdas change.
+    explicit override.
     """
     lambdas = lambdas or {}
     unknown = set(lambdas) - _LAMBDA_KEYS
@@ -223,6 +222,7 @@ class DOT:
         ls_solution: bool = True,
         batch_size: int = 500,
         device: Optional[str] = None,
+        verbose: bool = False,
     ):
         """
         Parameters
@@ -266,6 +266,8 @@ class DOT:
             Batch size for GPU processing.
         device : str, optional
             'cuda' or 'cpu'.
+        verbose : bool
+            Print the resolved optimisation config (see print_config()).
         """
         ref = _ref_to_anndata(ref)
         spatial = _spatial_to_anndata(spatial)
@@ -311,6 +313,8 @@ class DOT:
             'sparsity_coef': sparsity_coef,
         }
 
+        self._weights_to_lambdas = weights_to_lambdas
+
         S = self.spatial.n_obs
         G = self.spatial.n_vars
         has_pairs = 'dot_spatial_pairs' in self.spatial.obsp
@@ -327,6 +331,7 @@ class DOT:
             'max_size': max_size,
             'min_size': min_size,
             'has_pairs': has_pairs,
+            'n_pairs': n_pairs,
         }
 
         self.batch_size = batch_size
@@ -336,6 +341,69 @@ class DOT:
 
         if ls_solution:
             self.solution = self._ls_solution()
+
+        if verbose:
+            self.print_config()
+
+    # ------------------------------------------------------------------
+    # Config inspection
+    # ------------------------------------------------------------------
+    def print_config(self) -> None:
+        """Print the resolved optimisation configuration."""
+        cfg = self.opt_config
+        w = cfg['weights']
+        final_lambdas = cfg['lambdas']
+        overrides = cfg['lambda_overrides']
+        has_pairs = cfg['has_pairs']
+        is_default = self._weights_to_lambdas is _default_weights_to_lambdas
+
+        print(f"DOT optimisation configuration (mode={cfg['mode']!r}):")
+        print()
+        print("weights:")
+        for name in ('gene_weight', 'spot_weight', 'sparsity_coef', 'spatial_weight', 'ratios_weight'):
+            print(f"  {name:<15}: {w[name]:.4f}")
+        print(f"  max_size/min_size: {cfg['max_size']}/{cfg['min_size']}")
+        if not is_default:
+            print(
+                f"  (weights_to_lambdas: custom function {self._weights_to_lambdas.__name__!r} -- "
+                "weight/lambda mapping below is not the default formula)"
+            )
+        print()
+
+        # Recompute the weight/transform-derived (pre-override) lambdas
+        # fresh, purely for this display -- cheap (five floats), and avoids
+        # threading a second return value through _resolve_lambdas' already
+        # tested contract.
+        S = self.spatial.n_obs
+        G = self.spatial.n_vars
+        weight_derived = self._weights_to_lambdas(
+            w, S=S, G=G, max_size=cfg['max_size'], n_pairs=cfg['n_pairs'], has_pairs=has_pairs,
+        )
+
+        formulas = {
+            'l_a': 'ratios_weight',
+            'l_g': 'gene_weight',
+            'l_i': 'spot_weight * (1 - sparsity_coef)',
+            'l_sp': 'spot_weight * sparsity_coef',
+            'l_s': 'spatial_weight',
+        }
+
+        rows = []
+        for key in ('l_g', 'l_i', 'l_sp', 'l_s', 'l_a'):
+            notes = []
+            if key in overrides:
+                notes.append(f"user-set directly (weights alone: {weight_derived[key]:.4f})")
+            if key == 'l_s' and not has_pairs:
+                notes.append("inactive (no spatial pairs)")
+            row = {'term': key, 'lambda': final_lambdas[key], 'notes': ", ".join(notes)}
+            if is_default:
+                row['weight param'] = formulas[key]
+            rows.append(row)
+
+        columns = ['term', 'weight param', 'lambda', 'notes'] if is_default \
+            else ['term', 'lambda', 'notes']
+        df = pd.DataFrame(rows, columns=columns).set_index('term')
+        print(df.to_string(float_format=lambda x: f"{x:.4f}"))
 
     # ------------------------------------------------------------------
     # Least-squares initialisation
