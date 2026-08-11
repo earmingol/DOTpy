@@ -14,6 +14,8 @@ from dotpy.core import (
     _resolve_lambdas,
     _safe_log2,
     _spatial_to_anndata,
+    _sqrt_env,
+    _sqrt_env_grad,
     _validate_weights,
 )
 from dotpy.preprocessing import setup_reference, setup_spatial
@@ -226,6 +228,54 @@ class TestSafeLog2:
         # log2(-1)->0 (NaN->0), log2(4)=2, log2(1)=0.
         out = _safe_log2(torch.tensor([0.0, -1.0, 4.0, 1.0]))
         assert out.tolist() == pytest.approx([-20.0, 0.0, 2.0, 0.0])
+
+
+class TestSqrtEnv:
+    """Pins _sqrt_env/_sqrt_env_grad's piecewise linear/sqrt envelope."""
+
+    _THRESHOLD = 4e-4
+
+    def test_below_threshold_matches_linear_formula(self):
+        v = torch.tensor([0.0, 1e-4])
+        out = _sqrt_env(v)
+        assert out.tolist() == pytest.approx([0.01, 0.0125])
+
+    def test_at_or_above_threshold_matches_sqrt(self):
+        v = torch.tensor([self._THRESHOLD, 1.0, 4.0])
+        out = _sqrt_env(v)
+        assert out.tolist() == pytest.approx([0.02, 1.0, 2.0])
+
+    def test_continuous_at_threshold_boundary(self):
+        just_below = _sqrt_env(torch.tensor([self._THRESHOLD - 1e-8]))
+        at_threshold = _sqrt_env(torch.tensor([self._THRESHOLD]))
+        assert just_below.item() == pytest.approx(at_threshold.item(), abs=1e-5)
+
+    def test_grad_below_threshold_is_constant_slope(self):
+        v = torch.tensor([0.0, 1e-4])
+        out = _sqrt_env_grad(v)
+        assert out.tolist() == pytest.approx([25.0, 25.0])
+
+    def test_grad_at_or_above_threshold_matches_derivative_formula(self):
+        v = torch.tensor([1.0, 4.0])
+        out = _sqrt_env_grad(v)
+        assert out.tolist() == pytest.approx([0.5, 0.25], abs=1e-5)
+
+    def test_grad_at_threshold_is_25(self):
+        # The envelope is constructed so the linear piece is exactly
+        # tangent to sqrt at the boundary: 0.5/sqrt(4e-4) = 25.0, matching
+        # the linear slope. Checked directly, not via finite differences,
+        # since a finite-difference window straddling this exact point
+        # picks up sqrt's curvature rather than the pointwise derivative.
+        out = _sqrt_env_grad(torch.tensor([self._THRESHOLD]))
+        assert out.item() == pytest.approx(25.0)
+
+    def test_grad_matches_finite_difference_of_sqrt_env(self):
+        eps = 1e-4
+        for v0 in [0.0, 1e-4, 0.01, 1.0, 4.0]:
+            v = torch.tensor([v0])
+            numerical = (_sqrt_env(v + eps) - _sqrt_env(v - eps)) / (2 * eps)
+            analytical = _sqrt_env_grad(v)
+            assert numerical.item() == pytest.approx(analytical.item(), abs=1e-2)
 
 
 class TestValidateWeights:
