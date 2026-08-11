@@ -566,6 +566,7 @@ class DOT:
         l_g = lambdas['l_g']
         l_i = lambdas['l_i']
         l_sp = lambdas['l_sp']
+        l_c = lambdas['l_c']
         l_s = lambdas['l_s']
 
         use_pairs = self.opt_config['has_pairs'] and l_s > 0
@@ -575,6 +576,13 @@ class DOT:
             pairs_j_np = pairs_mat.col.astype(np.int64)
             pairs_w_np = pairs_mat.data.astype(np.float32)
 
+        if l_c > 0:
+            w_sc = np.zeros(C, dtype=np.float32)
+            for k in range(K):
+                idx = cluster_indices_list[k]
+                w_sc[idx] = r_sc[k] / len(idx)
+            w_sc = w_sc / w_sc.sum() * C
+
         # ============================================================
         # 2. Move to device ONCE
         # ============================================================
@@ -583,12 +591,15 @@ class DOT:
         X_ref_norm = F.normalize(X_ref, p=2, dim=1)         # C × G  (L2-normed rows)
         X_sp_row_norm = F.normalize(X_sp, p=2, dim=1)       # S × G  (spot-wise cosine + linear sparsity)
         X_sp_col_norm = F.normalize(X_sp, p=2, dim=0)       # S × G  (gene-wise cosine)
-        del X_sp                                              # free – raw spatial no longer needed
+        if l_c == 0:
+            del X_sp                                          # free – only needed for the cluster-wise term
 
         c2m = torch.from_numpy(cluster_to_major).to(device)
         r_sc_t = torch.from_numpy(r_sc).to(device)
         sc_ratios_t = torch.from_numpy(sc_ratios).to(device)
         r_st_t = torch.from_numpy(r_st).to(device)
+        if l_c > 0:
+            w_sc_t = torch.from_numpy(w_sc).to(device)
 
         # Pre-build scatter indices for cluster→major aggregation
         # cluster_scatter[c] = k  (same as c2m, but we keep both for clarity)
@@ -745,6 +756,27 @@ class DOT:
                         Dt[:, s0:s1].add_(lin_d, alpha=l_sp)
                         dcosine_lin += (Yt_b * lin_d).sum().item()
 
+            # ============ CLUSTER-WISE COSINE ============
+            dcosine_sc = 0.0
+            if l_c > 0:
+
+                sc_xt = Yt @ X_sp                                          # C × G
+
+                sc_xt_inorms = sc_xt.norm(dim=1, keepdim=True).clamp(min=1e-10)
+                sc_xt_n = sc_xt / sc_xt_inorms
+
+                csc = (sc_xt_n * X_ref_norm).sum(dim=1)
+                dc = (1 - csc).clamp(min=0)
+                dc_coefs = w_sc_t / sc_xt_inorms.squeeze(1)
+
+                dc_coefs = dc_coefs * _sqrt_env_grad(dc)
+                dc_sqrt = _sqrt_env(dc)
+                dcosine_sc = (dc_sqrt * w_sc_t).sum().item()
+
+                sc_de = l_c * (X_ref_norm - sc_xt_n * csc.unsqueeze(1)) * dc_coefs.unsqueeze(1)
+
+                Dt -= (X_sp @ sc_de.T).T
+
             # ============ GENE-WISE COSINE  (chunked) ============
             dcosine_g = 0.0
             if l_g > 0:
@@ -823,6 +855,7 @@ class DOT:
             # ---- Objective + gap ----
             ft = (l_i * dcosine_st
                   + l_sp * dcosine_lin
+                  + l_c * dcosine_sc
                   + l_g * dcosine_g
                   + l_s * d_s
                   + l_a * ratio_err)
