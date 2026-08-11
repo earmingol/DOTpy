@@ -68,9 +68,18 @@ def _spatial_to_anndata(spatial: Union[Dict, AnnData]) -> AnnData:
     return adata
 
 
-def _coarsest_clusters(ref: AnnData) -> Dict[str, np.ndarray]:
-    """Major type -> positional row indices, derived from ref's coarsest hierarchy level."""
-    labels = ref.obs[ref.uns['level_keys'][0]].values
+def _clusters_at_level(ref: AnnData, level: Optional[str] = None) -> Dict[str, np.ndarray]:
+    """
+    Cell type at the given hierarchy level -> positional row indices in ref.
+    Defaults to the coarsest level; raises if level isn't a valid one.
+    """
+    level_keys = ref.uns['level_keys']
+    if level is None:
+        level = level_keys[0]
+    elif level not in level_keys:
+        raise ValueError(f"level must be one of {list(level_keys)}, got {level!r}")
+
+    labels = ref.obs[level].values
     return {ct: np.where(labels == ct)[0] for ct in pd.unique(labels)}
 
 
@@ -253,7 +262,7 @@ class DOT:
         S, G = X_sp_np.shape
         C = X_ref_np.shape[0]
 
-        clusters = _coarsest_clusters(self.ref)
+        clusters = _clusters_at_level(self.ref)
         cell_types = list(clusters.keys())
         K = len(cell_types)
 
@@ -653,18 +662,46 @@ class DOT:
     # ------------------------------------------------------------------
     # Results
     # ------------------------------------------------------------------
-    def get_weights(self, normalize: bool = True) -> np.ndarray:
+    def get_weights(self, level: Optional[str] = None, normalize: bool = True) -> pd.DataFrame:
+        """
+        Per-spot cell-type weights, aggregated to the given cell type level.
+
+        Parameters
+        ----------
+        level : str, optional
+            A column name from ref.uns['level_keys']. Defaults to the
+            coarsest level. Finer levels are computed lazily on demand 
+            from the finest-grained solution.
+        normalize : bool
+            Normalize each spot's weights to sum to 1.
+
+        Returns
+        -------
+        pd.DataFrame
+            Spots (index) x cell types at the requested level (columns).
+        """
         if self.weights is None:
             raise ValueError("Not fitted yet – call fit() first.")
-        w = self.weights.copy()
+        clusters = _clusters_at_level(self.ref, level)
+        cell_types = list(clusters.keys())
+
+        if level is None or level == self.ref.uns['level_keys'][0]:
+            w = self.weights.copy()
+        else:
+            w = np.zeros((self.solution.shape[1], len(cell_types)), dtype=np.float32)
+            for k, ct in enumerate(cell_types):
+                w[:, k] = self.solution[clusters[ct]].sum(axis=0)
+
         if normalize:
             rs = w.sum(axis=1, keepdims=True)
             rs[rs == 0] = 1
-            w /= rs
-        return w
+            w = w / rs
 
-    def get_cell_types(self) -> list:
-        return list(_coarsest_clusters(self.ref).keys())
+        return pd.DataFrame(w, index=self.spatial.obs_names, columns=cell_types)
+
+    def get_cell_types(self, level: Optional[str] = None) -> list:
+        """Cell-type labels at the given hierarchy level (defaults to coarsest)."""
+        return list(_clusters_at_level(self.ref, level).keys())
 
 
 # ======================================================================
