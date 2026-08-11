@@ -1042,10 +1042,9 @@ class DOT:
 # ======================================================================
 
 def _safe_log2(x: torch.Tensor) -> torch.Tensor:
-    """log2 that maps 0 → 0 and clips -inf."""
-    out = torch.log2(x.clamp(min=1e-10))
-    out = torch.nan_to_num(out, nan=0.0, posinf=0.0, neginf=-20.0)
-    return out
+    """log2 with NaN/±inf replaced, matching R's safelog2: NaN -> 0, ±inf -> -20."""
+    out = torch.log2(x)
+    return torch.nan_to_num(out, nan=0.0, posinf=-20.0, neginf=-20.0)
 
 
 _ENV_MIN = 1e-2

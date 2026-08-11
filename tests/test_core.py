@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 from anndata import AnnData
 from scipy.sparse import issparse, triu
 
@@ -11,6 +12,7 @@ from dotpy.core import (
     _default_weights_to_lambdas,
     _ref_to_anndata,
     _resolve_lambdas,
+    _safe_log2,
     _spatial_to_anndata,
     _validate_weights,
 )
@@ -198,6 +200,32 @@ class TestClustersAtLevel:
 
         with pytest.raises(ValueError, match="level must be one of"):
             _clusters_at_level(adata, level="bogus")
+
+
+class TestSafeLog2:
+    """Pins _safe_log2 to R's safelog2 boundary values."""
+
+    def test_zero_maps_to_minus_20(self):
+        out = _safe_log2(torch.tensor([0.0]))
+        assert out.item() == pytest.approx(-20.0)
+
+    def test_negative_maps_to_zero(self):
+        out = _safe_log2(torch.tensor([-1.0, -100.0]))
+        assert out.tolist() == pytest.approx([0.0, 0.0])
+
+    def test_positive_inf_maps_to_minus_20(self):
+        out = _safe_log2(torch.tensor([float("inf")]))
+        assert out.item() == pytest.approx(-20.0)
+
+    def test_normal_positive_values_match_log2_exactly(self):
+        out = _safe_log2(torch.tensor([1.0, 2.0, 4.0, 0.5]))
+        assert out.tolist() == pytest.approx([0.0, 1.0, 2.0, -1.0])
+
+    def test_matches_r_safelog2_on_a_mixed_vector(self):
+        # Same vector run through R's safelog2 by hand: log2(0)->-20,
+        # log2(-1)->0 (NaN->0), log2(4)=2, log2(1)=0.
+        out = _safe_log2(torch.tensor([0.0, -1.0, 4.0, 1.0]))
+        assert out.tolist() == pytest.approx([-20.0, 0.0, 2.0, 0.0])
 
 
 class TestValidateWeights:
