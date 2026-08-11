@@ -3,7 +3,7 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 import warnings
-from typing import Optional, Dict, Union
+from typing import Optional, Dict, Union, Callable
 from anndata import AnnData
 from scipy.sparse import issparse, triu
 from scipy import linalg as sp_linalg
@@ -83,6 +83,126 @@ def _clusters_at_level(ref: AnnData, level: Optional[str] = None) -> Dict[str, n
     return {ct: np.where(labels == ct)[0] for ct in pd.unique(labels)}
 
 
+# Mode is a convenience preset: it only supplies *defaults* for the
+# weights below, individually-passed values always win over it. spot_weight
+# is deliberately absent here -- its default depends on the resolved
+# max_size (see __init__), not on mode directly.
+MODE_PRESETS: Dict[str, Dict[str, float]] = {
+    'highres': dict(gene_weight=1.0, spatial_weight=0.01, ratios_weight=0.0, sparsity_coef=0.6, max_size=1),
+    'lowres':  dict(gene_weight=1.0, spatial_weight=0.01, ratios_weight=0.0, sparsity_coef=0.4, max_size=20),
+}
+
+_LAMBDA_KEYS = {'l_a', 'l_g', 'l_i', 'l_sp', 'l_s'}
+
+
+def _validate_weights(
+    gene_weight: float,
+    spot_weight: float,
+    spatial_weight: float,
+    ratios_weight: float,
+    sparsity_coef: float,
+) -> None:
+    """
+    Validate the optimisation loss weights, matching the original R/paper
+    formulas (see _default_weights_to_lambdas).
+    """
+    raw = {
+        'gene_weight': gene_weight,
+        'spot_weight': spot_weight,
+        'spatial_weight': spatial_weight,
+        'ratios_weight': ratios_weight,
+    }
+    for name, value in raw.items():
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0, got {value}")
+    if sum(raw.values()) <= 0:
+        raise ValueError(
+            "At least one of gene_weight, spot_weight, spatial_weight, "
+            "ratios_weight must be > 0."
+        )
+    if not (0 <= sparsity_coef <= 1):
+        raise ValueError(f"sparsity_coef must be in [0, 1], got {sparsity_coef}")
+
+
+def _default_weights_to_lambdas(
+    weights: Dict[str, float],
+    *,
+    S: int,
+    G: int,
+    max_size: int,
+    n_pairs: int,
+    has_pairs: bool,
+) -> Dict[str, float]:
+    """
+    The original R/paper formulas for turning loss weights into the actual
+    optimisation coefficients (lambdas). l_i already folds in
+    (1 - sparsity_coef) here, once, rather than re-applying it inside the
+    optimisation loop -- this is what makes a direct lambdas={'l_i': ...}
+    override in DOT.__init__() actually stick, instead of being silently
+    scaled down further by sparsity_coef at the point of use.
+    """
+    sparsity_coef = weights['sparsity_coef']
+    return {
+        'l_a': weights['ratios_weight'] / max_size,
+        'l_g': weights['gene_weight'] * S / G,
+        'l_i': weights['spot_weight'] * (1 - sparsity_coef),
+        'l_sp': weights['spot_weight'] * sparsity_coef / max_size,
+        'l_s': weights['spatial_weight'] * S / (max_size * n_pairs) if has_pairs else 0.0,
+    }
+
+
+def _resolve_lambdas(
+    weights: Dict[str, float],
+    lambdas: Optional[Dict[str, float]],
+    weights_to_lambdas: Callable,
+    *,
+    S: int,
+    G: int,
+    max_size: int,
+    n_pairs: int,
+    has_pairs: bool,
+) -> Dict[str, float]:
+    """
+    Resolve the final optimisation coefficients: weights_to_lambdas's
+    output, with any direct lambdas overrides applied on top. l_s is
+    forced to 0 (with a warning) if it would otherwise be nonzero despite
+    no spatial pairs existing, so opt_config['lambdas'] stays truthful
+    regardless of whether that came from the weight-derived default or an
+    explicit override. Shared by DOT.__init__() and set_config(), since
+    both need to redo this same resolution whenever weights/lambdas change.
+    """
+    lambdas = lambdas or {}
+    unknown = set(lambdas) - _LAMBDA_KEYS
+    if unknown:
+        raise ValueError(
+            f"lambdas contains unknown keys {sorted(unknown)}, "
+            f"must be a subset of {sorted(_LAMBDA_KEYS)}"
+        )
+
+    computed_lambdas = weights_to_lambdas(
+        weights, S=S, G=G, max_size=max_size, n_pairs=n_pairs, has_pairs=has_pairs,
+    )
+    missing = _LAMBDA_KEYS - set(computed_lambdas)
+    if missing:
+        raise ValueError(
+            f"weights_to_lambdas must return all of {sorted(_LAMBDA_KEYS)}, "
+            f"missing {sorted(missing)}"
+        )
+
+    final_lambdas = {**computed_lambdas, **lambdas}
+    if not has_pairs and final_lambdas['l_s'] != 0:
+        warnings.warn(
+            "l_s (spatial coherence) is nonzero, but no spatial neighbour "
+            "pairs were found in spatial -- it will have no effect on "
+            "fitting.",
+            UserWarning,
+            stacklevel=find_stack_level(),
+        )
+        final_lambdas['l_s'] = 0.0
+
+    return final_lambdas
+
+
 class DOT:
     """Deconvolution by Optimal Transport – GPU-optimised batched solver."""
 
@@ -90,6 +210,16 @@ class DOT:
         self,
         spatial: Union[Dict, AnnData],
         ref: Union[Dict, AnnData],
+        mode: str = 'highres',
+        gene_weight: Optional[float] = None,
+        spot_weight: Optional[float] = None,
+        spatial_weight: Optional[float] = None,
+        ratios_weight: Optional[float] = None,
+        sparsity_coef: Optional[float] = None,
+        max_size: Optional[int] = None,
+        min_size: int = 1,
+        lambdas: Optional[Dict[str, float]] = None,
+        weights_to_lambdas: Callable = _default_weights_to_lambdas,
         ls_solution: bool = True,
         batch_size: int = 500,
         device: Optional[str] = None,
@@ -100,6 +230,36 @@ class DOT:
         spatial, ref : Dict or AnnData
             Output AnnData of setup_spatial() / setup_reference(). Dict is the
             legacy shape and still supported, but deprecated.
+        mode : ``'highres'`` or ``'lowres'``
+            Convenience preset supplying defaults for gene_weight,
+            spatial_weight, ratios_weight, sparsity_coef, and max_size. Any
+            of those passed explicitly overrides the preset's value for it.
+        gene_weight, spatial_weight, ratios_weight : float, optional
+            Relative weight of, respectively: gene-wise cosine fit, spatial
+            coherence, and reference abundance matching, matching the original 
+            weight-to-lambda formulas (see weights_to_lambdas).
+        spot_weight : float, optional
+            Relative weight of spot-wise cosine fit. Defaults to 1.0 if the
+            resolved max_size == 1, else 0.25 (matches the original R/paper
+            behaviour) -- this default depends on max_size, not mode alone.
+        sparsity_coef : float, optional
+            In [0, 1]. Mixing ratio, within spot_weight's own share, between
+            spot-wise cosine fit (1 - sparsity_coef) and sparsity
+            (sparsity_coef).
+        max_size, min_size : int
+            Frank-Wolfe box constraint: min/max "cells" a spot's mass can
+            represent.
+        lambdas : dict, optional
+            Direct overrides for the actual optimisation coefficients 
+            (any subset of 'l_a', 'l_g', 'l_i', 'l_sp', 'l_s'), applied
+            after weights_to_lambdas, bypassing weight-based scaling
+            entirely for just those terms. Everything not present here
+            still comes from the weights above.
+        weights_to_lambdas : callable, optional
+            Computes the coefficients from the resolved weights. Defaults
+            to the original R/paper formulas. Signature:
+            (weights: dict, *, S, G, max_size, n_pairs, has_pairs) -> dict,
+            returning all of 'l_a', 'l_g', 'l_i', 'l_sp', 'l_s'.
         ls_solution : bool
             Use ridge-regularised least-squares initialisation (recommended).
         batch_size : int
@@ -128,6 +288,46 @@ class DOT:
         self.spatial = spatial[:, sp_idx].copy()
         self.ref = ref[:, rf_idx].copy()
         self.device = device or 'cpu'
+
+        # --- Optimisation config ---
+        if mode not in MODE_PRESETS:
+            raise ValueError(f"mode must be one of {list(MODE_PRESETS)}, got {mode!r}")
+        preset = MODE_PRESETS[mode]
+
+        max_size = preset['max_size'] if max_size is None else max_size
+        gene_weight = preset['gene_weight'] if gene_weight is None else gene_weight
+        spot_weight = (1.0 if max_size == 1 else 0.25) if spot_weight is None else spot_weight
+        spatial_weight = preset['spatial_weight'] if spatial_weight is None else spatial_weight
+        ratios_weight = preset['ratios_weight'] if ratios_weight is None else ratios_weight
+        sparsity_coef = preset['sparsity_coef'] if sparsity_coef is None else sparsity_coef
+
+        _validate_weights(gene_weight, spot_weight, spatial_weight, ratios_weight, sparsity_coef)
+
+        weights = {
+            'gene_weight': gene_weight,
+            'spot_weight': spot_weight,
+            'spatial_weight': spatial_weight,
+            'ratios_weight': ratios_weight,
+            'sparsity_coef': sparsity_coef,
+        }
+
+        S = self.spatial.n_obs
+        G = self.spatial.n_vars
+        has_pairs = 'dot_spatial_pairs' in self.spatial.obsp
+        n_pairs = triu(self.spatial.obsp['dot_spatial_pairs'], k=1).nnz if has_pairs else 0
+
+        self.opt_config = {
+            'mode': mode,
+            'weights': weights,
+            'lambdas': _resolve_lambdas(
+                weights, lambdas, weights_to_lambdas,
+                S=S, G=G, max_size=max_size, n_pairs=n_pairs, has_pairs=has_pairs,
+            ),
+            'lambda_overrides': set(lambdas) if lambdas else set(),
+            'max_size': max_size,
+            'min_size': min_size,
+            'has_pairs': has_pairs,
+        }
 
         self.batch_size = batch_size
         self.solution = None
@@ -173,9 +373,6 @@ class DOT:
     # ------------------------------------------------------------------
     def fit(
         self,
-        mode: str = 'highres',
-        ratios_weight: float = 0.0,
-        max_spot_size: int = 20,
         iterations: int = 100,
         gap_threshold: float = 0.01,
         verbose: bool = False,
@@ -187,13 +384,11 @@ class DOT:
         """
         Run DOT optimisation.
 
+        The optimisation objective itself (mode / weights / sparsity_coef /
+        max_size / lambdas) is configured at DOT() construction time.
+
         Parameters
         ----------
-        mode : ``'highres'`` or ``'lowres'``
-        ratios_weight : float
-            Weight for matching reference cell-type abundances.
-        max_spot_size : int
-            Max cells per spot (lowres mode).
         iterations : int
             Frank-Wolfe iterations.
         gap_threshold : float
@@ -205,22 +400,11 @@ class DOT:
         use_mixed_precision : bool
             Use float16 intermediates on GPU (saves memory).
         """
-        if mode == 'highres':
-            sparsity_coef, max_size = 0.6, 1
-        elif mode == 'lowres':
-            sparsity_coef, max_size = 0.4, max_spot_size
-        else:
-            raise ValueError("mode must be 'highres' or 'lowres'")
-
         start_iter = 1
         if resume_from is not None:
             start_iter = self._load_checkpoint(resume_from, verbose)
 
         self._run_optimisation(
-            ratios_weight=ratios_weight,
-            sparsity_coef=sparsity_coef,
-            max_size=max_size,
-            min_size=1,
             iterations=iterations,
             gap_threshold=gap_threshold,
             verbose=verbose,
@@ -237,7 +421,6 @@ class DOT:
     @torch.no_grad()
     def _run_optimisation(
         self,
-        ratios_weight, sparsity_coef, max_size, min_size,
         iterations, gap_threshold, verbose,
         checkpoint_dir, checkpoint_freq, start_iteration,
         use_mixed_precision=False,
@@ -277,27 +460,32 @@ class DOT:
         sc_ratios = np.array([self.ref.uns['ratios'][ct] for ct in cell_types], dtype=np.float32)
         sc_ratios /= sc_ratios.sum()
 
+        max_size = self.opt_config['max_size']
+        min_size = self.opt_config['min_size']
+        # Only needed below for warm-start rescaling -- the loop itself
+        # reads l_i/l_sp, which already fold sparsity_coef in (see
+        # _default_weights_to_lambdas).
+        sparsity_coef = self.opt_config['weights']['sparsity_coef']
+
         r_st = np.full(S, 0.9 * min_size + 0.1 * max_size, dtype=np.float32)
         n_st = r_st.sum()
         r_sc = sc_ratios * n_st
         r_sc_ex = r_sc[cluster_to_major]
 
-        # Loss weights
-        inner = [1.0, 0.25 if max_size > 1 else 1.0, 0.0, 0.01]
-        l_a = ratios_weight / max_size
-        l_g = inner[0] * S / G
-        l_i = inner[1]
-        l_sp = l_i * sparsity_coef / max_size
+        # Loss coefficients, resolved once at DOT() construction time.
+        lambdas = self.opt_config['lambdas']
+        l_a = lambdas['l_a']
+        l_g = lambdas['l_g']
+        l_i = lambdas['l_i']
+        l_sp = lambdas['l_sp']
+        l_s = lambdas['l_s']
 
-        has_pairs = 'dot_spatial_pairs' in self.spatial.obsp
-        if has_pairs:
+        use_pairs = self.opt_config['has_pairs'] and l_s > 0
+        if use_pairs:
             pairs_mat = triu(self.spatial.obsp['dot_spatial_pairs'], k=1).tocoo()
             pairs_i_np = pairs_mat.row.astype(np.int64)
             pairs_j_np = pairs_mat.col.astype(np.int64)
             pairs_w_np = pairs_mat.data.astype(np.float32)
-            l_s = inner[3] * S / (max_size * len(pairs_i_np))
-        else:
-            l_s = 0.0
 
         # ============================================================
         # 2. Move to device ONCE
@@ -325,7 +513,7 @@ class DOT:
                 torch.from_numpy(cluster_indices_list[k]).to(device)
             )
 
-        if has_pairs:
+        if use_pairs:
             p_i = torch.from_numpy(pairs_i_np).to(device)
             p_j = torch.from_numpy(pairs_j_np).to(device)
             p_w = torch.from_numpy(pairs_w_np).to(device) * 0.5 / np.log(2)
@@ -425,7 +613,7 @@ class DOT:
             dcosine_st = 0.0
             dcosine_lin = 0.0
 
-            need_spot = (sparsity_coef < 1 and l_i > 0) or l_sp > 0
+            need_spot = l_i > 0 or l_sp > 0
             if need_spot:
                 for b in range(n_batches):
                     s0 = b * batch
@@ -441,7 +629,7 @@ class DOT:
                         st_xt = Yt_b.T @ X_ref
 
                     # -- spot-wise cosine --
-                    if sparsity_coef < 1 and l_i > 0:
+                    if l_i > 0:
                         norms = st_xt.norm(dim=1, keepdim=True).clamp(min=1e-10)
                         st_xt_n = st_xt / norms
 
@@ -451,8 +639,7 @@ class DOT:
                         di_sqrt = _sqrt_env(di)
                         dcosine_st += di_sqrt.sum().item()
 
-                        coef = l_i * (1 - sparsity_coef)
-                        st_de = coef * (Xsp_b_n - st_xt_n * csi.unsqueeze(1)) \
+                        st_de = l_i * (Xsp_b_n - st_xt_n * csi.unsqueeze(1)) \
                             * d_i_grad.unsqueeze(1) / norms
 
                         if compute_dtype == torch.float16:
@@ -495,7 +682,7 @@ class DOT:
 
             # ============ SPATIAL COHERENCE  (vectorised) ============
             d_s = 0.0
-            if l_s > 0 and has_pairs:
+            if use_pairs:
                 # Ytk is K × S
                 # Vectorised over all pairs at once
                 n_pairs = p_i.shape[0]
@@ -546,7 +733,7 @@ class DOT:
             Yt_h[kk, torch.arange(S, device=device)] = fill_val
 
             # ---- Objective + gap ----
-            ft = (l_i * (1 - sparsity_coef) * dcosine_st
+            ft = (l_i * dcosine_st
                   + l_sp * dcosine_lin
                   + l_g * dcosine_g
                   + l_s * d_s
