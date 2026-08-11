@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from anndata import AnnData
-from scipy.sparse import triu
+from scipy.sparse import issparse, triu
 
 from dotpy.core import (
     DOT,
@@ -594,6 +594,17 @@ class TestDOTFitOutputFormat:
 
         assert not np.allclose(dot_default.get_weights().values, dot_override.get_weights().values)
 
+    def test_cluster_weight_actually_affects_fit(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+
+        dot_default = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot_default.fit(iterations=5, verbose=False)
+
+        dot_cw = DOT(spatial=spatial_adata, ref=ref_adata, cluster_weight=10.0, device="cpu")
+        dot_cw.fit(iterations=5, verbose=False)
+
+        assert not np.allclose(dot_default.get_weights().values, dot_cw.get_weights().values)
+
     def test_get_weights_at_finer_level_has_more_columns(self):
         ref_adata, spatial_adata = _make_dot_inputs()
         dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
@@ -713,6 +724,14 @@ class TestDOTFitOutputFormat:
         dot.fit(iterations=5, verbose=False)
         assert dot.get_weights().shape[0] == spatial_adata.n_obs
 
+    def test_fit_with_cluster_weight_runs(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, cluster_weight=1.0, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+        weights = dot.get_weights()
+        assert weights.shape[0] == spatial_adata.n_obs
+        assert np.isfinite(weights.values).all()
+
     def test_dict_and_anndata_inputs_produce_matching_weights(self):
         ref_adata, spatial_adata = _make_dot_inputs()
         ref_dict = _ref_dict_from_adata(ref_adata)
@@ -729,3 +748,42 @@ class TestDOTFitOutputFormat:
         w_dict = dot_dict.get_weights()
         assert list(w_adata.columns) == list(w_dict.columns)
         assert np.allclose(w_adata.values, w_dict.values)
+
+
+def _cluster_wise_mismatch(dot):
+    """
+    Mean cosine distance between each reference sub-cluster's
+    spatially-implied profile and its own reference profile, computed
+    independently of DOT's internals -- what l_c/cluster_weight is
+    supposed to reduce.
+    """
+    Yt = dot.solution
+    X_sp = dot.spatial.X
+    X_sp = X_sp.toarray() if issparse(X_sp) else np.asarray(X_sp)
+    X_ref = dot.ref.X
+    X_ref = X_ref.toarray() if issparse(X_ref) else np.asarray(X_ref)
+
+    agg = Yt @ X_sp
+    agg_norms = np.linalg.norm(agg, axis=1, keepdims=True)
+    agg_norms[agg_norms == 0] = 1
+    agg_n = agg / agg_norms
+
+    ref_norms = np.linalg.norm(X_ref, axis=1, keepdims=True)
+    ref_norms[ref_norms == 0] = 1
+    ref_n = X_ref / ref_norms
+
+    cos_sim = (agg_n * ref_n).sum(axis=1)
+    return float((1 - cos_sim).mean())
+
+
+class TestClusterWiseCosine:
+    def test_higher_cluster_weight_reduces_cluster_profile_mismatch(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+
+        dot_default = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot_default.fit(iterations=30, verbose=False)
+
+        dot_cw = DOT(spatial=spatial_adata, ref=ref_adata, cluster_weight=10.0, device="cpu")
+        dot_cw.fit(iterations=30, verbose=False)
+
+        assert _cluster_wise_mismatch(dot_cw) < _cluster_wise_mismatch(dot_default)
