@@ -591,8 +591,9 @@ class DOT:
         X_ref_norm = F.normalize(X_ref, p=2, dim=1)         # C × G  (L2-normed rows)
         X_sp_row_norm = F.normalize(X_sp, p=2, dim=1)       # S × G  (spot-wise cosine + linear sparsity)
         X_sp_col_norm = F.normalize(X_sp, p=2, dim=0)       # S × G  (gene-wise cosine)
-        if l_c == 0:
-            del X_sp                                          # free – only needed for the cluster-wise term
+        if l_c > 0:
+            X_sp_norms = X_sp.norm(dim=1, keepdim=True)     # S × 1  (raw magnitude, cluster-wise cosine)
+        del X_sp                                              # free – reconstructed per-batch below if needed
 
         c2m = torch.from_numpy(cluster_to_major).to(device)
         r_sc_t = torch.from_numpy(r_sc).to(device)
@@ -756,11 +757,24 @@ class DOT:
                         Dt[:, s0:s1].add_(lin_d, alpha=l_sp)
                         dcosine_lin += (Yt_b * lin_d).sum().item()
 
-            # ============ CLUSTER-WISE COSINE ============
+            # ============ CLUSTER-WISE COSINE  (batched) ============
             dcosine_sc = 0.0
             if l_c > 0:
+                # pass 1: accumulate each cluster's spatially-implied
+                # profile in chunks -- raw X_sp isn't kept resident, so
+                # each batch's values are reconstructed from the
+                # already-normalized rows and their stored magnitude
+                sc_xt = torch.zeros(C, G, device=device, dtype=torch.float32)  # C × G
+                for b in range(n_batches):
+                    s0 = b * batch
+                    s1 = min(s0 + batch, S)
+                    Yt_b = Yt[:, s0:s1]                       # C × b
+                    Xsp_b = X_sp_row_norm[s0:s1] * X_sp_norms[s0:s1]  # b × G  (reconstructed raw)
 
-                sc_xt = Yt @ X_sp                                          # C × G
+                    if compute_dtype == torch.float16:
+                        sc_xt += (Yt_b.half() @ Xsp_b.half()).float()
+                    else:
+                        sc_xt += Yt_b @ Xsp_b
 
                 sc_xt_inorms = sc_xt.norm(dim=1, keepdim=True).clamp(min=1e-10)
                 sc_xt_n = sc_xt / sc_xt_inorms
@@ -775,7 +789,18 @@ class DOT:
 
                 sc_de = l_c * (X_ref_norm - sc_xt_n * csc.unsqueeze(1)) * dc_coefs.unsqueeze(1)
 
-                Dt -= (X_sp @ sc_de.T).T
+                # pass 2: broadcast the small per-cluster correction back
+                # onto every spot, again reconstructing raw values batch
+                # by batch
+                for b in range(n_batches):
+                    s0 = b * batch
+                    s1 = min(s0 + batch, S)
+                    Xsp_b = X_sp_row_norm[s0:s1] * X_sp_norms[s0:s1]  # b × G
+
+                    if compute_dtype == torch.float16:
+                        Dt[:, s0:s1] -= (Xsp_b.half() @ sc_de.half().T).float().T
+                    else:
+                        Dt[:, s0:s1] -= (Xsp_b @ sc_de.T).T
 
             # ============ GENE-WISE COSINE  (chunked) ============
             dcosine_g = 0.0
