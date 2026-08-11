@@ -396,6 +396,61 @@ class TestDOTOptConfig:
             DOT(spatial=spatial_adata, ref=ref_adata, weights_to_lambdas=incomplete, ls_solution=False)
 
 
+class TestPrintConfig:
+    def test_runs_without_error_and_prints_something(self, capsys):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        dot.print_config()
+        out = capsys.readouterr().out
+        assert out != ""
+
+    def test_default_transform_shows_weight_param_column(self, capsys):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        dot.print_config()
+        out = capsys.readouterr().out
+        assert "weight param" in out
+        assert "spot_weight * (1 - sparsity_coef)" in out
+        assert "spot_weight * sparsity_coef" in out
+
+    def test_custom_transform_omits_weight_param_and_shows_disclaimer(self, capsys):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+
+        def my_custom_transform(weights, *, S, G, max_size, n_pairs, has_pairs):
+            return {"l_a": 0.1, "l_g": 1.5, "l_i": 0.3, "l_sp": 0.05, "l_s": 0.0}
+
+        dot = DOT(
+            spatial=spatial_adata, ref=ref_adata,
+            weights_to_lambdas=my_custom_transform, ls_solution=False,
+        )
+        dot.print_config()
+        out = capsys.readouterr().out
+        assert "weight param" not in out
+        assert "my_custom_transform" in out
+        assert "not the default formula" in out
+
+    def test_override_shows_user_set_note(self, capsys):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, lambdas={"l_g": 2.0}, ls_solution=False)
+        dot.print_config()
+        out = capsys.readouterr().out
+        assert "user-set directly" in out
+        assert "2.0000" in out
+
+    def test_inactive_note_only_appears_for_l_s_without_pairs(self, capsys):
+        ref_adata1, spatial_adata_no_pairs = _make_dot_inputs(with_pairs=False)
+        dot_no_pairs = DOT(spatial=spatial_adata_no_pairs, ref=ref_adata1, ls_solution=False)
+        dot_no_pairs.print_config()
+        out_no_pairs = capsys.readouterr().out
+        assert "inactive (no spatial pairs)" in out_no_pairs
+
+        ref_adata2, spatial_adata_pairs = _make_dot_inputs(with_pairs=True)
+        dot_pairs = DOT(spatial=spatial_adata_pairs, ref=ref_adata2, ls_solution=False)
+        dot_pairs.print_config()
+        out_pairs = capsys.readouterr().out
+        assert "inactive" not in out_pairs
+
+
 class TestDOTInit:
     def test_anndata_inputs_produce_anndata_attributes(self, recwarn):
         ref_adata, spatial_adata = _make_dot_inputs()
