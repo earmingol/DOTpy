@@ -4,7 +4,7 @@ import pytest
 from anndata import AnnData
 from scipy.sparse import triu
 
-from dotpy.core import DOT, _coarsest_clusters, _ref_to_anndata, _spatial_to_anndata
+from dotpy.core import DOT, _clusters_at_level, _ref_to_anndata, _spatial_to_anndata
 from dotpy.preprocessing import setup_reference, setup_spatial
 from _helpers import (
     _make_clustered_spatial_adata,
@@ -143,8 +143,8 @@ class TestSpatialToAnnData:
             _spatial_to_anndata(42)
 
 
-class TestCoarsestClusters:
-    def test_groups_by_coarsest_level(self):
+class TestClustersAtLevel:
+    def test_defaults_to_coarsest_level(self):
         obs = pd.DataFrame({
             "major": ["A", "A", "B", "B", "B"],
             "subtype": ["A_0", "A_1", "B_0", "B_0", "B_1"],
@@ -153,10 +153,23 @@ class TestCoarsestClusters:
         adata = AnnData(X=_make_expression(5, 4, seed=0), obs=obs)
         adata.uns["level_keys"] = ["major", "subtype"]
 
-        result = _coarsest_clusters(adata)
+        result = _clusters_at_level(adata)
         assert set(result.keys()) == {"A", "B"}
         assert sorted(result["A"].tolist()) == [0, 1]
         assert sorted(result["B"].tolist()) == [2, 3, 4]
+
+    def test_groups_by_explicit_finer_level(self):
+        obs = pd.DataFrame({
+            "major": ["A", "A", "B", "B", "B"],
+            "subtype": ["A_0", "A_1", "B_0", "B_0", "B_1"],
+        })
+        obs.index = obs.index.astype(str)
+        adata = AnnData(X=_make_expression(5, 4, seed=0), obs=obs)
+        adata.uns["level_keys"] = ["major", "subtype"]
+
+        result = _clusters_at_level(adata, level="subtype")
+        assert set(result.keys()) == {"A_0", "A_1", "B_0", "B_1"}
+        assert sorted(result["B_0"].tolist()) == [2, 3]
 
     def test_single_level_hierarchy(self):
         obs = pd.DataFrame({"major": ["A", "B", "A"]})
@@ -164,9 +177,18 @@ class TestCoarsestClusters:
         adata = AnnData(X=_make_expression(3, 4, seed=1), obs=obs)
         adata.uns["level_keys"] = ["major"]
 
-        result = _coarsest_clusters(adata)
+        result = _clusters_at_level(adata)
         assert sorted(result["A"].tolist()) == [0, 2]
         assert sorted(result["B"].tolist()) == [1]
+
+    def test_invalid_level_raises(self):
+        obs = pd.DataFrame({"major": ["A", "B", "A"]})
+        obs.index = obs.index.astype(str)
+        adata = AnnData(X=_make_expression(3, 4, seed=2), obs=obs)
+        adata.uns["level_keys"] = ["major"]
+
+        with pytest.raises(ValueError, match="level must be one of"):
+            _clusters_at_level(adata, level="bogus")
 
 
 class TestDOTInit:
@@ -229,6 +251,26 @@ class TestDOTInit:
         dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
         assert set(dot.get_cell_types()) == {"A", "B"}
 
+    def test_get_cell_types_with_explicit_level_returns_finer_labels(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        _, finest_key = ref_adata.uns["level_keys"]
+        fine_labels = dot.get_cell_types(level=finest_key)
+        assert set(fine_labels) == set(ref_adata.obs[finest_key])
+
+    def test_get_cell_types_invalid_level_raises(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        with pytest.raises(ValueError, match="level must be one of"):
+            dot.get_cell_types(level="bogus")
+
+    def test_get_cell_types_returns_list_with_no_duplicates(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        cell_types = dot.get_cell_types()
+        assert isinstance(cell_types, list)
+        assert len(cell_types) == len(set(cell_types))
+
     def test_gene_alignment_keeps_only_common_genes_in_order(self):
         ref_adata, spatial_adata = _make_dot_inputs()
         dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
@@ -252,15 +294,115 @@ class TestDOTFitOutputFormat:
 
         weights = dot.get_weights()
         assert weights.shape == (spatial_adata.n_obs, len(dot.get_cell_types()))
+        assert list(weights.index) == list(dot.spatial.obs_names)
+        assert list(weights.columns) == dot.get_cell_types()
 
-    def test_get_weights_normalizes_rows_to_one(self):
+    def test_get_weights_at_finer_level_has_more_columns(self):
         ref_adata, spatial_adata = _make_dot_inputs()
         dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
         dot.fit(iterations=5, verbose=False)
 
-        weights = dot.get_weights(normalize=True)
+        coarsest_key, finest_key = ref_adata.uns["level_keys"]
+        coarse_weights = dot.get_weights(level=coarsest_key)
+        fine_weights = dot.get_weights(level=finest_key)
+
+        assert list(coarse_weights.columns) == dot.get_cell_types(level=coarsest_key)
+        assert list(fine_weights.columns) == dot.get_cell_types(level=finest_key)
+        assert fine_weights.shape[1] >= coarse_weights.shape[1]
+
+    def test_finer_level_weights_sum_to_coarser_level_weights(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+
+        coarsest_key, finest_key = ref_adata.uns["level_keys"]
+        coarse_weights = dot.get_weights(level=coarsest_key, normalize=False)
+        fine_weights = dot.get_weights(level=finest_key, normalize=False)
+        parent_of = ref_adata.obs.set_index(finest_key)[coarsest_key]
+
+        for ct in coarse_weights.columns:
+            children = [c for c in fine_weights.columns if parent_of[c] == ct]
+            summed = fine_weights[children].sum(axis=1)
+            assert np.allclose(summed, coarse_weights[ct])
+
+    def test_get_weights_default_normalizes_rows_to_one(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+
+        weights = dot.get_weights()
         row_sums = weights.sum(axis=1)
         assert np.allclose(row_sums, 1.0, atol=1e-3)
+
+    def test_get_weights_normalize_false_returns_raw_weights(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+
+        raw = dot.get_weights(normalize=False)
+        assert np.allclose(raw.values, dot.weights)
+
+    def test_get_weights_handles_all_zero_row_without_nan(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+
+        dot.weights[0, :] = 0.0  # force one spot to have zero total weight
+        weights = dot.get_weights(normalize=True)
+        assert not np.isnan(weights.values).any()
+        assert np.allclose(weights.iloc[0].values, 0.0)
+
+    def test_get_weights_invalid_level_raises(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+        with pytest.raises(ValueError, match="level must be one of"):
+            dot.get_weights(level="bogus")
+
+    def test_get_weights_explicit_coarsest_level_matches_default(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+
+        coarsest_key = ref_adata.uns["level_keys"][0]
+        w_default = dot.get_weights()
+        w_explicit = dot.get_weights(level=coarsest_key)
+        assert list(w_default.columns) == list(w_explicit.columns)
+        assert np.allclose(w_default.values, w_explicit.values)
+
+    def test_get_weights_does_not_mutate_self_weights_or_solution(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+
+        weights_before = dot.weights.copy()
+        solution_before = dot.solution.copy()
+        finest_key = ref_adata.uns["level_keys"][1]
+
+        dot.get_weights(normalize=True)
+        dot.get_weights(normalize=False)
+        dot.get_weights(level=finest_key, normalize=True)
+
+        assert np.allclose(dot.weights, weights_before)
+        assert np.allclose(dot.solution, solution_before)
+
+    def test_dict_input_dot_only_supports_major_level(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        ref_dict = _ref_dict_from_adata(ref_adata)
+        spatial_dict = _spatial_dict_from_adata(spatial_adata)
+
+        with pytest.warns(FutureWarning, match="deprecated"):
+            dot = DOT(spatial=spatial_dict, ref=ref_dict, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+
+        assert dot.get_cell_types() == dot.get_cell_types(level="major")
+        w_default = dot.get_weights()
+        w_major = dot.get_weights(level="major")
+        assert list(w_default.columns) == list(w_major.columns)
+        assert np.allclose(w_default.values, w_major.values)
+
+        with pytest.raises(ValueError, match="level must be one of"):
+            dot.get_weights(level="subtype")
 
     def test_get_weights_before_fit_raises(self):
         ref_adata, spatial_adata = _make_dot_inputs()
@@ -286,4 +428,7 @@ class TestDOTFitOutputFormat:
             dot_dict = DOT(spatial=spatial_dict, ref=ref_dict, device="cpu")
         dot_dict.fit(iterations=5, verbose=False)
 
-        assert np.allclose(dot_adata.get_weights(), dot_dict.get_weights())
+        w_adata = dot_adata.get_weights()
+        w_dict = dot_dict.get_weights()
+        assert list(w_adata.columns) == list(w_dict.columns)
+        assert np.allclose(w_adata.values, w_dict.values)
