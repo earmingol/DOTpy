@@ -88,11 +88,11 @@ def _clusters_at_level(ref: AnnData, level: Optional[str] = None) -> Dict[str, n
 # is deliberately absent here -- its default depends on the resolved
 # max_size (see __init__), not on mode directly.
 MODE_PRESETS: Dict[str, Dict[str, float]] = {
-    'highres': dict(gene_weight=1.0, spatial_weight=0.01, ratios_weight=0.0, sparsity_coef=0.6, max_size=1),
-    'lowres':  dict(gene_weight=1.0, spatial_weight=0.01, ratios_weight=0.0, sparsity_coef=0.4, max_size=20),
+    'highres': dict(gene_weight=1.0, spatial_weight=0.01, ratios_weight=0.0, sparsity_coef=0.6, cluster_weight=0.0, max_size=1),
+    'lowres':  dict(gene_weight=1.0, spatial_weight=0.01, ratios_weight=0.0, sparsity_coef=0.4, cluster_weight=0.0, max_size=20),
 }
 
-_LAMBDA_KEYS = {'l_a', 'l_g', 'l_i', 'l_sp', 'l_s'}
+_LAMBDA_KEYS = {'l_a', 'l_g', 'l_i', 'l_sp', 'l_s', 'l_c'}
 
 
 def _validate_weights(
@@ -101,6 +101,7 @@ def _validate_weights(
     spatial_weight: float,
     ratios_weight: float,
     sparsity_coef: float,
+    cluster_weight: float,
 ) -> None:
     """
     Validate the optimisation loss weights, matching the original R/paper
@@ -111,6 +112,7 @@ def _validate_weights(
         'spot_weight': spot_weight,
         'spatial_weight': spatial_weight,
         'ratios_weight': ratios_weight,
+        'cluster_weight': cluster_weight
     }
     for name, value in raw.items():
         if value < 0:
@@ -129,6 +131,7 @@ def _default_weights_to_lambdas(
     *,
     S: int,
     G: int,
+    C: int,
     max_size: int,
     n_pairs: int,
     has_pairs: bool,
@@ -147,6 +150,7 @@ def _default_weights_to_lambdas(
         'l_g': weights['gene_weight'] * S / G,
         'l_i': weights['spot_weight'] * (1 - sparsity_coef),
         'l_sp': weights['spot_weight'] * sparsity_coef / max_size,
+        'l_c': weights['cluster_weight'] * S / C,
         'l_s': weights['spatial_weight'] * S / (max_size * n_pairs) if has_pairs else 0.0,
     }
 
@@ -158,6 +162,7 @@ def _resolve_lambdas(
     *,
     S: int,
     G: int,
+    C: int,
     max_size: int,
     n_pairs: int,
     has_pairs: bool,
@@ -179,7 +184,7 @@ def _resolve_lambdas(
         )
 
     computed_lambdas = weights_to_lambdas(
-        weights, S=S, G=G, max_size=max_size, n_pairs=n_pairs, has_pairs=has_pairs,
+        weights, S=S, G=G, C=C, max_size=max_size, n_pairs=n_pairs, has_pairs=has_pairs,
     )
     missing = _LAMBDA_KEYS - set(computed_lambdas)
     if missing:
@@ -215,6 +220,7 @@ class DOT:
         spatial_weight: Optional[float] = None,
         ratios_weight: Optional[float] = None,
         sparsity_coef: Optional[float] = None,
+        cluster_weight: Optional[float] = None,
         max_size: Optional[int] = None,
         min_size: int = 1,
         lambdas: Optional[Dict[str, float]] = None,
@@ -246,20 +252,27 @@ class DOT:
             In [0, 1]. Mixing ratio, within spot_weight's own share, between
             spot-wise cosine fit (1 - sparsity_coef) and sparsity
             (sparsity_coef).
+        cluster_weight : float, optional
+            Relative weight of cluster-wise cosine fit (does each reference
+            sub-cluster's spatially-implied expression profile still
+            resemble its own reference profile). Defaults to 0 (off),
+            matching the original R default. Not yet consumed by
+            fit() -- computed and shown in print_config(), but has no
+            effect on the optimisation until a later step lands.
         max_size, min_size : int
             Frank-Wolfe box constraint: min/max "cells" a spot's mass can
             represent.
         lambdas : dict, optional
-            Direct overrides for the actual optimisation coefficients 
-            (any subset of 'l_a', 'l_g', 'l_i', 'l_sp', 'l_s'), applied
+            Direct overrides for the actual optimisation coefficients
+            (any subset of 'l_a', 'l_g', 'l_i', 'l_sp', 'l_s', 'l_c'), applied
             after weights_to_lambdas, bypassing weight-based scaling
             entirely for just those terms. Everything not present here
             still comes from the weights above.
         weights_to_lambdas : callable, optional
             Computes the coefficients from the resolved weights. Defaults
             to the original R/paper formulas. Signature:
-            (weights: dict, *, S, G, max_size, n_pairs, has_pairs) -> dict,
-            returning all of 'l_a', 'l_g', 'l_i', 'l_sp', 'l_s'.
+            (weights: dict, *, S, G, C, max_size, n_pairs, has_pairs) -> dict,
+            returning all of 'l_a', 'l_g', 'l_i', 'l_sp', 'l_s', 'l_c'.
         ls_solution : bool
             Use ridge-regularised least-squares initialisation (recommended).
         batch_size : int
@@ -302,8 +315,11 @@ class DOT:
         spatial_weight = preset['spatial_weight'] if spatial_weight is None else spatial_weight
         ratios_weight = preset['ratios_weight'] if ratios_weight is None else ratios_weight
         sparsity_coef = preset['sparsity_coef'] if sparsity_coef is None else sparsity_coef
+        cluster_weight = preset['cluster_weight'] if cluster_weight is None else cluster_weight
 
-        _validate_weights(gene_weight, spot_weight, spatial_weight, ratios_weight, sparsity_coef)
+        _validate_weights(
+            gene_weight, spot_weight, spatial_weight, ratios_weight, sparsity_coef, cluster_weight,
+        )
 
         weights = {
             'gene_weight': gene_weight,
@@ -311,12 +327,14 @@ class DOT:
             'spatial_weight': spatial_weight,
             'ratios_weight': ratios_weight,
             'sparsity_coef': sparsity_coef,
+            'cluster_weight': cluster_weight,
         }
 
         self._weights_to_lambdas = weights_to_lambdas
 
         S = self.spatial.n_obs
         G = self.spatial.n_vars
+        C = self.ref.n_obs
         has_pairs = 'dot_spatial_pairs' in self.spatial.obsp
         n_pairs = triu(self.spatial.obsp['dot_spatial_pairs'], k=1).nnz if has_pairs else 0
 
@@ -325,7 +343,7 @@ class DOT:
             'weights': weights,
             'lambdas': _resolve_lambdas(
                 weights, lambdas, weights_to_lambdas,
-                S=S, G=G, max_size=max_size, n_pairs=n_pairs, has_pairs=has_pairs,
+                S=S, G=G, C=C, max_size=max_size, n_pairs=n_pairs, has_pairs=has_pairs,
             ),
             'lambda_overrides': set(lambdas) if lambdas else set(),
             'max_size': max_size,
@@ -360,7 +378,7 @@ class DOT:
         print(f"DOT optimisation configuration (mode={cfg['mode']!r}):")
         print()
         print("weights:")
-        for name in ('gene_weight', 'spot_weight', 'sparsity_coef', 'spatial_weight', 'ratios_weight'):
+        for name in ('gene_weight', 'spot_weight', 'sparsity_coef', 'cluster_weight', 'spatial_weight', 'ratios_weight'):
             print(f"  {name:<15}: {w[name]:.4f}")
         print(f"  max_size/min_size: {cfg['max_size']}/{cfg['min_size']}")
         if not is_default:
@@ -376,8 +394,9 @@ class DOT:
         # tested contract.
         S = self.spatial.n_obs
         G = self.spatial.n_vars
+        C = self.ref.n_obs
         weight_derived = self._weights_to_lambdas(
-            w, S=S, G=G, max_size=cfg['max_size'], n_pairs=cfg['n_pairs'], has_pairs=has_pairs,
+            w, S=S, G=G, C=C, max_size=cfg['max_size'], n_pairs=cfg['n_pairs'], has_pairs=has_pairs,
         )
 
         formulas = {
@@ -385,11 +404,12 @@ class DOT:
             'l_g': 'gene_weight',
             'l_i': 'spot_weight * (1 - sparsity_coef)',
             'l_sp': 'spot_weight * sparsity_coef',
+            'l_c': 'cluster_weight',
             'l_s': 'spatial_weight',
         }
 
         rows = []
-        for key in ('l_g', 'l_i', 'l_sp', 'l_s', 'l_a'):
+        for key in ('l_g', 'l_i', 'l_sp', 'l_c', 'l_s', 'l_a'):
             notes = []
             if key in overrides:
                 notes.append(f"user-set directly (weights alone: {weight_derived[key]:.4f})")
