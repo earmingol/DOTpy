@@ -8,6 +8,7 @@ from anndata import AnnData
 from scipy.sparse import csr_matrix, issparse
 
 from dotpy.preprocessing import (
+    _de_scores_logfc_rank,
     _default_k_heuristic,
     _symmetric_pairs_matrix,
     check_subtype_consistency,
@@ -17,6 +18,7 @@ from dotpy.preprocessing import (
     setup_reference,
     setup_spatial,
     summarize_subtypes,
+    validate_reference_input,
 )
 from _helpers import (
     _make_clustered_spatial_adata,
@@ -672,6 +674,52 @@ class TestSummarizeSubtypes:
         assert sum(summary["ratios"].values()) == pytest.approx(1.0)
 
 
+class TestDeScoresLogfcRank:
+    def test_output_shape_and_dtype(self):
+        centroids = _make_expression(3, 10, seed=0)
+        scores = _de_scores_logfc_rank(centroids)
+        assert scores.shape == (3, 10)
+        assert scores.dtype == np.float32
+
+    def test_matches_hand_verified_values_no_ties(self):
+        # Every gene has a distinct log-fold-change within each row, so the
+        # ranking is fully deterministic (no tie-breaking involved).
+        centroids = np.array([
+            [20.0, 1.0, 8.0, 4.0],
+            [1.0, 20.0, 4.0, 8.0],
+        ])
+        scores = _de_scores_logfc_rank(centroids)
+        assert scores.tolist() == [[1.0, 4.0, 2.0, 3.0], [4.0, 1.0, 3.0, 2.0]]
+
+    def test_lower_score_means_more_distinctive_marker(self):
+        # gene0 is cluster0's marker, gene1 is cluster1's -- each cluster's
+        # own marker gene should get the lowest (best) score in its row.
+        centroids = np.array([
+            [10.0, 1.0, 5.0, 5.0],
+            [1.0, 10.0, 5.0, 5.0],
+        ])
+        scores = _de_scores_logfc_rank(centroids)
+        assert scores[0].argmin() == 0
+        assert scores[1].argmin() == 1
+
+    def test_median_over_more_than_one_comparison(self):
+        # 3 clusters -> each row's score is a median over 2 pairwise
+        # comparisons, not a single one.
+        centroids = np.array([
+            [10.0, 1.0, 1.0],
+            [1.0, 10.0, 1.0],
+            [1.0, 1.0, 10.0],
+        ])
+        scores = _de_scores_logfc_rank(centroids)
+        assert scores.argmin(axis=1).tolist() == [0, 1, 2]
+
+    def test_zero_entries_do_not_produce_nan_or_inf(self):
+        centroids = np.array([[0.0, 5.0], [5.0, 0.0]])
+        scores = _de_scores_logfc_rank(centroids)
+        assert not np.isnan(scores).any()
+        assert not np.isinf(scores).any()
+
+
 class TestSelectDeGenes:
     def test_selects_genes_with_known_differential_signal(self):
         centroids = _make_expression(3, 20, seed=0)
@@ -757,6 +805,125 @@ class TestSelectDeGenes:
         select_de_genes(centroids, max_genes=5, verbose=False)
         out = capsys.readouterr().out
         assert out == ""
+
+
+def _valid_ref_adata(n_cells=20, n_genes=10, seed=0):
+    obs = pd.DataFrame({"cell_type": ["T0"] * (n_cells // 2) + ["T1"] * (n_cells // 2)})
+    return _make_ref_adata(obs, n_genes=n_genes, seed=seed)
+
+
+class TestValidateReferenceInput:
+    def test_valid_input_does_not_raise(self):
+        adata = _valid_ref_adata()
+        validate_reference_input(
+            adata, "cell_type", max_input_genes=100,
+            warn_mt=True, check_counts=True, check_nonnegative=True,
+        )  # no raise
+
+    def test_missing_cell_type_key_raises(self):
+        adata = _valid_ref_adata()
+        with pytest.raises(ValueError, match="not found in adata.obs"):
+            validate_reference_input(
+                adata, "bogus_key", max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_nan_in_cell_type_key_raises(self):
+        adata = _valid_ref_adata()
+        adata.obs.loc[adata.obs_names[0], "cell_type"] = np.nan
+        with pytest.raises(ValueError, match="missing \\(NaN\\) value"):
+            validate_reference_input(
+                adata, "cell_type", max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_list_of_keys_checks_every_key_not_just_the_first(self):
+        adata = _valid_ref_adata()
+        adata.obs["lineage"] = "L0"
+        adata.obs.loc[adata.obs_names[0], "lineage"] = np.nan
+        with pytest.raises(ValueError, match="lineage.*missing \\(NaN\\) value"):
+            validate_reference_input(
+                adata, ["cell_type", "lineage"], max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_negative_values_raise_by_default(self):
+        adata = _valid_ref_adata()
+        adata.X[0, 0] = -1.0
+        with pytest.raises(ValueError, match="negative values"):
+            validate_reference_input(
+                adata, "cell_type", max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_check_nonnegative_false_bypasses_negative_check(self):
+        adata = _valid_ref_adata()
+        adata.X[0, 0] = -1.0
+        validate_reference_input(
+            adata, "cell_type", max_input_genes=100,
+            warn_mt=True, check_counts=True, check_nonnegative=False,
+        )  # no raise
+
+    def test_non_integer_counts_raise_by_default(self):
+        adata = _valid_ref_adata()
+        adata.X[0, 0] = 1.5
+        with pytest.raises(ValueError, match="does not look like raw counts"):
+            validate_reference_input(
+                adata, "cell_type", max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_check_counts_false_bypasses_noninteger_check(self):
+        adata = _valid_ref_adata()
+        adata.X[0, 0] = 1.5
+        validate_reference_input(
+            adata, "cell_type", max_input_genes=100,
+            warn_mt=True, check_counts=False, check_nonnegative=True,
+        )  # no raise
+
+    def test_empty_cell_raises(self):
+        adata = _valid_ref_adata()
+        adata.X[0, :] = 0
+        with pytest.raises(ValueError, match="cell\\(s\\) have zero total counts"):
+            validate_reference_input(
+                adata, "cell_type", max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_empty_gene_raises(self):
+        adata = _valid_ref_adata()
+        adata.X[:, 0] = 0
+        with pytest.raises(ValueError, match="gene\\(s\\) have zero total counts"):
+            validate_reference_input(
+                adata, "cell_type", max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_warn_mt_true_warns_on_mt_genes(self):
+        adata = _valid_ref_adata()
+        adata.var_names = ["MT-ND1"] + list(adata.var_names[1:])
+        with pytest.warns(UserWarning, match="MT-"):
+            validate_reference_input(
+                adata, "cell_type", max_input_genes=100,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
+
+    def test_warn_mt_false_suppresses_warning(self, recwarn):
+        adata = _valid_ref_adata()
+        adata.var_names = ["MT-ND1"] + list(adata.var_names[1:])
+        validate_reference_input(
+            adata, "cell_type", max_input_genes=100,
+            warn_mt=False, check_counts=True, check_nonnegative=True,
+        )
+        assert len(recwarn) == 0
+
+    def test_too_many_genes_raises(self):
+        adata = _valid_ref_adata(n_genes=10)
+        with pytest.raises(ValueError, match="exceeding max_input_genes"):
+            validate_reference_input(
+                adata, "cell_type", max_input_genes=5,
+                warn_mt=True, check_counts=True, check_nonnegative=True,
+            )
 
 
 class TestSetupReference:
