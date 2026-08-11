@@ -74,11 +74,11 @@ spatial_processed = setup_spatial(
 dot = DOT(
     spatial_processed, 
     ref_processed,
+    mode='highres',
     batch_size=500  # Adjust for your GPU memory
 )
 
 dot.fit(
-    mode='highres',
     iterations=100,
     checkpoint_dir='./checkpoints',  # Save checkpoints
     checkpoint_freq=10,
@@ -103,7 +103,6 @@ plot_spatial_weights(
 
 ```python
 dot.fit(
-    mode='highres',
     iterations=100,
     resume_from='./checkpoints/checkpoint_iter_50.pkl',
     verbose=True
@@ -252,12 +251,13 @@ results/
 For subcellular resolution data where each spot typically contains 1 cell:
 
 ```python
-dot.fit(
+dot = DOT(
+    spatial_processed,
+    ref_processed,
     mode='highres',
     ratios_weight=0.0,
-    iterations=100,
-    verbose=True
 )
+dot.fit(iterations=100, verbose=True)
 ```
 
 ### Low-Resolution Data (Visium, ST)
@@ -265,13 +265,14 @@ dot.fit(
 For spot-based technologies where spots contain multiple cells:
 
 ```python
-dot.fit(
+dot = DOT(
+    spatial_processed,
+    ref_processed,
     mode='lowres',
-    max_spot_size=20,  # Maximum cells per spot
+    max_size=20,  # Maximum cells per spot
     ratios_weight=0.3,  # Weight for matching cell type proportions
-    iterations=100,
-    verbose=True
 )
+dot.fit(iterations=100, verbose=True)
 ```
 
 ## Algorithm Overview
@@ -324,14 +325,14 @@ device = 'cuda' if torch.cuda.is_available() else 'cpu'
 dot = DOT(
     spatial_processed,
     ref_processed,
+    mode='highres',
+    ratios_weight=0.2,       # Weight for abundance matching
     batch_size=500,          # Adjust for GPU memory
     device=device            # Explicitly set device
 )
 
 # Fine-tune optimization
 dot.fit(
-    mode='highres',
-    ratios_weight=0.2,       # Weight for abundance matching
     iterations=200,          # More iterations
     gap_threshold=0.001,     # Tighter convergence
     use_mixed_precision=True,  # Use float16 on GPU
@@ -358,12 +359,12 @@ dot = DOT(
 ### Saving Results
 
 ```python
-# Add results to spatial AnnData
-spatial_adata.obsm['dot_weights'] = weights
+# Add results to spatial AnnData (weights is a DataFrame indexed by spot)
+spatial_adata.obsm['dot_weights'] = weights.loc[spatial_adata.obs.index,:]
 
 # Add individual cell type columns
-for i, ct in enumerate(cell_types):
-    spatial_adata.obs[f'dot_{ct}'] = weights[:, i]
+for ct in cell_types:
+    spatial_adata.obs[f'dot_{ct}'] = weights.loc[spatial_adata.obs.index,ct]
 
 # Save
 spatial_adata.write('spatial_with_deconvolution.h5ad')
@@ -446,11 +447,10 @@ ref_processed = setup_reference(
 )
 
 # Use smaller batch size
-dot = DOT(spatial, ref, batch_size=100)
+dot = DOT(spatial, ref, mode='highres', batch_size=100)
 
 # Enable mixed precision on GPU
 dot.fit(
-    mode='highres',
     use_mixed_precision=True,
     iterations=100
 )
@@ -460,11 +460,10 @@ dot.fit(
 
 ```python
 # Faster (fewer iterations)
-dot.fit(mode='highres', iterations=50)
+dot.fit(iterations=50)
 
 # More accurate (more iterations, tighter convergence)
 dot.fit(
-    mode='highres',
     iterations=200,
     gap_threshold=0.001
 )
@@ -502,7 +501,7 @@ Nat Commun 15, 4994 (2024). https://doi.org/10.1038/s41467-024-48868-z
 dot = DOT(spatial, ref, batch_size=100)
 
 # Solution 2: Enable mixed precision
-dot.fit(mode='highres', use_mixed_precision=True)
+dot.fit(use_mixed_precision=True)
 
 # Solution 3: Use CPU
 dot = DOT(spatial, ref, device='cpu')

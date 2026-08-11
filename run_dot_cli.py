@@ -261,6 +261,8 @@ def main():
         dot = DOT(
             spatial_processed,
             ref_processed,
+            mode=args.mode,
+            ratios_weight=args.ratios_weight,
             batch_size=args.batch_size,
             device=device
         )
@@ -271,8 +273,6 @@ def main():
             ckpt_dir = str(Path(args.checkpoint_dir) / str(sample_id))
 
         dot.fit(
-            mode=args.mode,
-            ratios_weight=args.ratios_weight,
             iterations=args.iterations,
             verbose=args.verbose,
             use_mixed_precision=args.mixed_precision,
@@ -281,16 +281,10 @@ def main():
             resume_from=args.resume_from,
         )
 
-        # Get results
-        weights = dot.get_weights(normalize=True)
+        # Get results -- get_weights() already returns a DataFrame indexed
+        # by spot and labeled by cell type.
+        weights_df = dot.get_weights(normalize=True)
         cell_types = dot.get_cell_types()
-
-        # Create weights DataFrame
-        weights_df = pd.DataFrame(
-            weights,
-            index=sample_indices,
-            columns=cell_types
-        )
 
         # Assign cell types
         sample_data.obs['cell_type'] = weights_df.idxmax(axis=1)
@@ -363,7 +357,7 @@ def main():
                 weights_plot_path = figures_dir / f"{args.output}{sample_suffix}_weights.png"
                 fig = plot_spatial_weights(
                     coords=sample_data.obsm['spatial'],
-                    weights=weights,
+                    weights=weights_df,
                     cell_types=cell_types,
                     save_path=str(weights_plot_path),
                 )

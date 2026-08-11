@@ -110,17 +110,15 @@ print(f"Running on: {device}")
 dot = DOT(
     spatial_processed, 
     ref_processed,
+    mode='highres',  # For Xenium, MERFISH, CosMx, etc.
+    # mode='lowres', max_size=20,  # OR for Visium, ST, etc.
     batch_size=500,  # Adjust based on GPU memory
     device=device
 )
 
 # 4. Run deconvolution
 print("Running DOT...")
-# For high-resolution data (Xenium, MERFISH, CosMx)
-dot.fit(mode='highres', iterations=100, verbose=True)
-
-# OR for low-resolution data (Visium, ST)
-# dot.fit(mode='lowres', max_spot_size=20, iterations=100, verbose=True)
+dot.fit(iterations=100, verbose=True)
 
 # 5. Get results
 weights = dot.get_weights(normalize=True)
@@ -140,8 +138,8 @@ plot_spatial_weights(
 
 # 7. Save results
 spatial_adata.obsm['dot_weights'] = weights
-for i, ct in enumerate(cell_types):
-    spatial_adata.obs[f'dot_{ct}'] = weights[:, i]
+for ct in cell_types:
+    spatial_adata.obs[f'dot_{ct}'] = weights[ct]
 
 spatial_adata.write('spatial_deconvolved.h5ad')
 print("Results saved!")
@@ -227,11 +225,17 @@ dot = DOT(
 
 ### DOT Fitting
 
+`mode`, `ratios_weight`, and `max_size` are configured when constructing `DOT`
+(see above), not at `fit()` time:
+
 ```python
 # High-resolution (subcellular)
+dot = DOT(
+    spatial_processed, ref_processed,
+    mode='highres',               # For Xenium, MERFISH, CosMx, etc.
+    ratios_weight=0.0,            # Weight for matching reference abundances (0-1)
+)
 dot.fit(
-    mode='highres',              # For Xenium, MERFISH, CosMx, etc.
-    ratios_weight=0.0,           # Weight for matching reference abundances (0-1)
     iterations=100,              # Number of optimization iterations
     gap_threshold=0.01,          # Convergence threshold
     use_mixed_precision=False,   # Use float16 on GPU (saves memory)
@@ -242,10 +246,13 @@ dot.fit(
 )
 
 # Low-resolution (spot-based)
+dot = DOT(
+    spatial_processed, ref_processed,
+    mode='lowres',                # For Visium, ST, etc.
+    ratios_weight=0.3,            # Higher weight to match reference proportions
+    max_size=20,                  # Max cells per spot
+)
 dot.fit(
-    mode='lowres',               # For Visium, ST, etc.
-    ratios_weight=0.3,           # Higher weight to match reference proportions
-    max_spot_size=20,            # Max cells per spot
     iterations=100,
     gap_threshold=0.01,
     verbose=True
@@ -281,7 +288,7 @@ spatial_adata.var_names = spatial_adata.var_names.str.upper()
 dot = DOT(spatial_processed, ref_processed, batch_size=100)
 
 # Option 2: Use mixed precision
-dot.fit(mode='highres', use_mixed_precision=True)
+dot.fit(use_mixed_precision=True)
 
 # Option 3: Reduce genes
 ref_processed = setup_reference(
@@ -375,7 +382,6 @@ if torch.cuda.is_available():
 ```python
 # Save checkpoints during long runs
 dot.fit(
-    mode='highres',
     iterations=200,
     checkpoint_dir='./checkpoints',
     checkpoint_freq=20,  # Save every 20 iterations
@@ -384,7 +390,6 @@ dot.fit(
 
 # Resume from checkpoint
 dot.fit(
-    mode='highres',
     iterations=300,  # Continue to 300 total
     resume_from='./checkpoints/checkpoint_iter_200.pkl',
     verbose=True

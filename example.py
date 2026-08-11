@@ -100,14 +100,19 @@ def example_workflow():
 
     # 3. Run optimisation
     print(f"\n-- Optimisation (batch_size={batch}, device={device}) --")
-    dot = DOT(sp, ref, ls_solution=True, batch_size=batch, device=device)
+    dot = DOT(
+        sp, ref,
+        mode='highres',
+        ratios_weight=0.0,
+        ls_solution=True,
+        batch_size=batch,
+        device=device,
+    )
 
     ckpt_dir = './checkpoints_example'
     Path(ckpt_dir).mkdir(exist_ok=True)
 
     dot.fit(
-        mode='highres',
-        ratios_weight=0.0,
         iterations=30,
         gap_threshold=0.01,
         verbose=True,
@@ -120,8 +125,8 @@ def example_workflow():
     weights = dot.get_weights(normalize=True)
     cts = dot.get_cell_types()
     print(f"\nWeights: {weights.shape}  |  Cell types: {cts}")
-    for i, ct in enumerate(cts):
-        print(f"  {ct}: mean={weights[:, i].mean():.4f}")
+    for ct in cts:
+        print(f"  {ct}: mean={weights[ct].mean():.4f}")
 
     # 5. Visualize
     print("\n-- Creating visualizations --")
@@ -159,11 +164,10 @@ def example_resume():
     ref = setup_reference(_make_reference(), cell_type_key='cell_type', verbose=False)
     sp = setup_spatial(_make_spatial(), verbose=False)
 
-    dot = DOT(sp, ref, batch_size=500, device=device)
+    dot = DOT(sp, ref, mode='highres', batch_size=500, device=device)
 
     print(f"Resuming optimization on {device}...")
     dot.fit(
-        mode='highres',
         iterations=50,
         resume_from=ckpt,
         checkpoint_dir='./checkpoints_example',
@@ -202,10 +206,9 @@ def example_memory_constrained():
         verbose=True
     )
 
-    dot = DOT(sp, ref, batch_size=100, device=device)  # Small batch size
+    dot = DOT(sp, ref, mode='highres', batch_size=100, device=device)  # Small batch size
 
     dot.fit(
-        mode='highres',
         iterations=20,
         verbose=True,
         use_mixed_precision=True,  # Use float16 to save memory
@@ -237,11 +240,10 @@ def example_high_quality():
         verbose=True
     )
 
-    dot = DOT(sp, ref, batch_size=500, device=device)
+    dot = DOT(sp, ref, mode='highres', batch_size=500, device=device)
 
     print(f"Running high-quality optimization on {device}...")
     dot.fit(
-        mode='highres',
         iterations=200,          # More iterations
         gap_threshold=0.001,     # Tighter convergence
         verbose=True,
@@ -265,8 +267,8 @@ def example_visualization():
     ref = setup_reference(_make_reference(), cell_type_key='cell_type', verbose=False)
     sp = setup_spatial(_make_spatial(), verbose=False)
 
-    dot = DOT(sp, ref, device=device)
-    dot.fit(mode='highres', iterations=30, verbose=False)
+    dot = DOT(sp, ref, mode='highres', device=device)
+    dot.fit(iterations=30, verbose=False)
 
     weights = dot.get_weights(normalize=True)
     cts = dot.get_cell_types()
