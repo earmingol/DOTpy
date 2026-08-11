@@ -10,6 +10,7 @@ from scipy.sparse import csr_matrix, issparse
 from dotpy.preprocessing import (
     _de_scores_logfc_rank,
     _default_k_heuristic,
+    _select_kmeans_genes,
     _symmetric_pairs_matrix,
     check_subtype_consistency,
     kmeans_define_subtypes,
@@ -118,6 +119,27 @@ class TestCheckSubtypeConsistency:
             "subtype": ["A1", "A1", "B1", "B2"],
         })
         check_subtype_consistency(obs, ["major", "subtype"])  # no raise
+
+
+class TestSelectKmeansGenes:
+    def test_single_major_type_returns_all_genes(self):
+        # No "other" major types to compare against -- can't compute a
+        # log-fold change, so every gene is returned unfiltered.
+        ct_centroid = np.array([1.0, 2.0, 3.0])
+        major_centroids = np.array([[1.0, 2.0, 3.0]])
+        result = _select_kmeans_genes(ct_centroid, major_centroids, {"A": 1.0}, "A")
+        assert list(result) == [0, 1, 2]
+
+    def test_more_passing_genes_than_max_genes_truncates_to_top_logfc(self):
+        ct_centroid = np.array([100.0, 90.0, 80.0, 70.0, 60.0])
+        major_centroids = np.array([
+            [0.0, 0.0, 0.0, 0.0, 0.0],  # A's own row, unused (ct_centroid is separate)
+            [1.0, 1.0, 1.0, 1.0, 1.0],  # B's centroid
+        ])
+        result = _select_kmeans_genes(
+            ct_centroid, major_centroids, {"A": 1.0, "B": 1.0}, "A", max_genes=3,
+        )
+        assert list(result) == [0, 1, 2]
 
 
 class TestKmeansDefineSubtypes:
@@ -1337,4 +1359,55 @@ class TestSetupSpatial:
         assert np.allclose(loaded.obsm["spatial"], result.obsm["spatial"])
         assert np.allclose(
             loaded.obsp["dot_spatial_pairs"].toarray(), result.obsp["dot_spatial_pairs"].toarray()
+        )
+
+    def test_th_nonspatial_augments_pairs_beyond_spatial_radius(self):
+        # 6 clusters of 2 spots each, all sharing the same expression
+        # profile but spaced far enough apart that only the 6 within
+        # -cluster pairs are found spatially -- th_nonspatial should add
+        # cross-cluster pairs (gene-expression-similar despite being out
+        # of radius) up to the max_pairs=N cap.
+        rng = np.random.default_rng(0)
+        n_genes = 8
+        n_clusters = 6
+        base = rng.integers(1, 10, size=(1, n_genes)).astype(np.float64)
+
+        X_parts, coords_parts = [], []
+        for c in range(n_clusters):
+            X_parts.append(base + rng.normal(0, 0.01, size=(2, n_genes)))
+            coords_parts.append(rng.uniform(-0.3, 0.3, size=(2, 2)) + np.array([c * 1000.0, 0.0]))
+        X = np.clip(np.vstack(X_parts), 0.1, None)
+        coords = np.vstack(coords_parts)
+        N = X.shape[0]
+
+        adata = AnnData(X=X, obs=pd.DataFrame(index=[str(i) for i in range(N)]))
+        adata.var_names = [f"gene{i}" for i in range(n_genes)]
+        adata.obsm["spatial"] = coords
+
+        result_off = setup_spatial(
+            adata.copy(), radius=2.0, th_gene_low=0.0, th_gene_high=1.0, th_nonspatial=0.0,
+        )
+        result_on = setup_spatial(
+            adata.copy(), radius=2.0, th_gene_low=0.0, th_gene_high=1.0, th_nonspatial=0.9,
+        )
+        n_pairs_off = result_off.obsp["dot_spatial_pairs"].nnz // 2
+        n_pairs_on = result_on.obsp["dot_spatial_pairs"].nnz // 2
+        assert n_pairs_off == n_clusters  # one pair per cluster
+        assert n_pairs_on > n_pairs_off
+        assert n_pairs_on <= N  # capped at max_pairs
+
+    def test_sparse_X_pairwise_cosine_matches_dense(self):
+        # test_sparse_X_works_end_to_end above uses th_spatial=0, which
+        # skips pair-finding entirely -- this specifically exercises the
+        # sparse branch of the pairwise cosine-similarity computation
+        # inside the radius-neighbor pair search.
+        adata_dense = _make_clustered_spatial_adata(n_clusters=3, spots_per_cluster=3, seed=62)
+        adata_sparse = adata_dense.copy()
+        adata_sparse.X = csr_matrix(adata_dense.X)
+
+        r_dense = setup_spatial(adata_dense, radius=2.0, th_gene_low=0.0, th_gene_high=1.0)
+        r_sparse = setup_spatial(adata_sparse, radius=2.0, th_gene_low=0.0, th_gene_high=1.0)
+
+        assert np.allclose(
+            r_dense.obsp["dot_spatial_pairs"].toarray(), r_sparse.obsp["dot_spatial_pairs"].toarray(),
         )

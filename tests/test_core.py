@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 import torch
 from anndata import AnnData
-from scipy.sparse import issparse, triu
+from scipy.sparse import csr_matrix, issparse, triu
 
 from dotpy.core import (
     DOT,
@@ -604,6 +604,19 @@ class TestDOTInit:
         dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
         assert dot.solution is None
 
+    def test_ls_solution_matches_between_sparse_and_dense_input(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+
+        dot_dense = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        sol_dense = dot_dense._ls_solution()
+
+        dot_sparse = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        dot_sparse.ref.X = csr_matrix(dot_sparse.ref.X)
+        dot_sparse.spatial.X = csr_matrix(dot_sparse.spatial.X)
+        sol_sparse = dot_sparse._ls_solution()
+
+        assert np.allclose(sol_dense, sol_sparse)
+
     def test_get_cell_types_returns_major_labels(self):
         ref_adata, spatial_adata = _make_dot_inputs()
         dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
@@ -655,6 +668,62 @@ class TestDOTFitOutputFormat:
         assert list(weights.index) == list(dot.spatial.obs_names)
         assert list(weights.columns) == dot.get_cell_types()
 
+    def test_fit_without_ls_solution_runs(self):
+        # Exercises the cold-start Yt initialization path in
+        # _run_optimisation (the "if Yt is None" branch), only reached
+        # when ls_solution=False leaves self.solution as None going into
+        # fit() -- never exercised by any other test, which all use the
+        # default ls_solution=True.
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False, device="cpu")
+        assert dot.solution is None
+        dot.fit(iterations=5, verbose=False)
+
+        weights = dot.get_weights()
+        assert weights.shape == (spatial_adata.n_obs, len(dot.get_cell_types()))
+        assert np.isfinite(weights.values).all()
+
+    def test_fit_rescues_near_zero_ls_solution_column(self):
+        # Exercises the near-zero-column rescue in the warm-start branch
+        # (Yt_cand[:, small] = 1.0 / C), for a spot whose LS-solution
+        # column sums to < 1e-3. Hand-crafted directly on dot.solution
+        # rather than relying on the real LS solve to happen to produce
+        # one, for a deterministic trigger.
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False, device="cpu")
+        C, S = dot.ref.n_obs, dot.spatial.n_obs
+        solution = np.full((C, S), 0.5, dtype=np.float32)
+        solution[:, 0] = 1e-6  # column sums to ~C*1e-6, well under 1e-3
+        dot.solution = solution
+        dot.fit(iterations=5, verbose=False)
+        assert np.isfinite(dot.get_weights().values).all()
+
+    def test_fit_rescales_ls_solution_with_low_sparsity_coef(self):
+        # Exercises the sparsity_coef <= 0.5 rescaling branch (max_size/
+        # min_size-based, vs. the >0.5 branch's simple normalize-to-1),
+        # only reached with lowres mode's default sparsity_coef (0.4).
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, mode="lowres", ls_solution=False, device="cpu")
+        C, S = dot.ref.n_obs, dot.spatial.n_obs
+        solution = np.full((C, S), 0.5, dtype=np.float32)
+        solution[:, 0] = 100.0  # column sum far exceeds max_size=20
+        dot.solution = solution
+        dot.fit(iterations=5, verbose=False)
+        assert np.isfinite(dot.get_weights().values).all()
+
+    def test_fit_mixes_uniform_weight_into_exact_zero_entries(self):
+        # Exercises the (Yt_cand == 0).any() fallback -- a literal zero
+        # surviving clamp+rescale gets blended toward uniform, avoiding a
+        # degenerate all-zero entry feeding into the optimisation.
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False, device="cpu")
+        C, S = dot.ref.n_obs, dot.spatial.n_obs
+        solution = np.full((C, S), 0.5, dtype=np.float32)
+        solution[0, 0] = 0.0  # exact zero, in a column that isn't "small" overall
+        dot.solution = solution
+        dot.fit(iterations=5, verbose=False)
+        assert np.isfinite(dot.get_weights().values).all()
+
     def test_fit_rejects_old_removed_params(self):
         ref_adata, spatial_adata = _make_dot_inputs()
         dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
@@ -671,6 +740,20 @@ class TestDOTFitOutputFormat:
         dot_override.fit(iterations=5, verbose=False)
 
         assert not np.allclose(dot_default.get_weights().values, dot_override.get_weights().values)
+
+    def test_ratios_weight_actually_affects_fit(self):
+        # ratios_weight/l_a defaults to 0.0 in both mode presets and was
+        # never previously set to a nonzero value in any test, so the
+        # abundance-matching term had never actually been exercised.
+        ref_adata, spatial_adata = _make_dot_inputs()
+
+        dot_default = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot_default.fit(iterations=5, verbose=False)
+
+        dot_ratios = DOT(spatial=spatial_adata, ref=ref_adata, ratios_weight=1.0, device="cpu")
+        dot_ratios.fit(iterations=5, verbose=False)
+
+        assert not np.allclose(dot_default.get_weights().values, dot_ratios.get_weights().values)
 
     def test_cluster_weight_actually_affects_fit(self):
         ref_adata, spatial_adata = _make_dot_inputs()
@@ -810,6 +893,14 @@ class TestDOTFitOutputFormat:
         assert weights.shape[0] == spatial_adata.n_obs
         assert np.isfinite(weights.values).all()
 
+    def test_fit_with_ratios_weight_runs(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ratios_weight=1.0, device="cpu")
+        dot.fit(iterations=5, verbose=False)
+        weights = dot.get_weights()
+        assert weights.shape[0] == spatial_adata.n_obs
+        assert np.isfinite(weights.values).all()
+
     def test_dict_and_anndata_inputs_produce_matching_weights(self):
         ref_adata, spatial_adata = _make_dot_inputs()
         ref_dict = _ref_dict_from_adata(ref_adata)
@@ -826,6 +917,65 @@ class TestDOTFitOutputFormat:
         w_dict = dot_dict.get_weights()
         assert list(w_adata.columns) == list(w_dict.columns)
         assert np.allclose(w_adata.values, w_dict.values)
+
+
+class TestCheckpointing:
+    def test_save_and_load_checkpoint_round_trips(self, tmp_path):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False, device="cpu")
+        C, S = dot.ref.n_obs, dot.spatial.n_obs
+
+        Yt = torch.rand(C, S)
+        Y_best = torch.rand(C, S)
+        history = {"iteration": [1, 2], "objective": [10.0, 9.0]}
+
+        dot._save_checkpoint(
+            str(tmp_path), iteration=2, Yt=Yt, Y_best=Y_best,
+            f_best=9.0, lb=8.5, history=history, verbose=False,
+        )
+        ckpt_path = tmp_path / "checkpoint_iter_2.pkl"
+        assert ckpt_path.exists()
+
+        next_iter = dot._load_checkpoint(str(ckpt_path), verbose=False)
+        assert next_iter == 3
+        assert np.allclose(dot.solution, Y_best.numpy())
+        assert dot.history == history
+
+    def test_fit_saves_checkpoint_files_at_expected_frequency(self, tmp_path):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot.fit(iterations=6, verbose=False, checkpoint_dir=str(tmp_path), checkpoint_freq=2)
+
+        saved = sorted(p.name for p in tmp_path.glob("checkpoint_iter_*.pkl"))
+        assert saved == ["checkpoint_iter_2.pkl", "checkpoint_iter_4.pkl", "checkpoint_iter_6.pkl"]
+
+    def test_resume_continues_from_checkpoint_with_comparable_quality(self, tmp_path):
+        # Resuming restarts from Y_best (not the live Yt at the point of
+        # interruption) and re-derives Yt through the same warm-start
+        # rescaling logic used for a fresh ls_solution -- so a resumed run
+        # is not bit-identical to an uninterrupted one (confirmed
+        # empirically: weights can differ by ~0.09 in absolute terms even
+        # though both reach comparable objective quality). Assert on
+        # objective closeness, not weight equality.
+        ref_adata, spatial_adata = _make_dot_inputs()
+
+        dot_full = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot_full.fit(iterations=10, verbose=False)
+
+        dot_part = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot_part.fit(iterations=5, verbose=False, checkpoint_dir=str(tmp_path), checkpoint_freq=5)
+        dot_part.fit(iterations=10, verbose=False, resume_from=str(tmp_path / "checkpoint_iter_5.pkl"))
+
+        obj_full = dot_full.history["objective"][-1]
+        obj_part = dot_part.history["objective"][-1]
+        assert obj_part == pytest.approx(obj_full, rel=0.01)
+
+        # history is scoped to the call that produced it, not cumulative
+        # across the resume boundary -- a real, non-obvious behavior
+        # worth pinning down rather than assuming continuity.
+        assert dot_part.history["iteration"] == [6, 7, 8, 9, 10]
+
+        assert np.isfinite(dot_part.get_weights().values).all()
 
 
 def _cluster_wise_mismatch(dot):
