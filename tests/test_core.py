@@ -4,7 +4,16 @@ import pytest
 from anndata import AnnData
 from scipy.sparse import triu
 
-from dotpy.core import DOT, _clusters_at_level, _ref_to_anndata, _spatial_to_anndata
+from dotpy.core import (
+    DOT,
+    MODE_PRESETS,
+    _clusters_at_level,
+    _default_weights_to_lambdas,
+    _ref_to_anndata,
+    _resolve_lambdas,
+    _spatial_to_anndata,
+    _validate_weights,
+)
 from dotpy.preprocessing import setup_reference, setup_spatial
 from _helpers import (
     _make_clustered_spatial_adata,
@@ -191,6 +200,202 @@ class TestClustersAtLevel:
             _clusters_at_level(adata, level="bogus")
 
 
+class TestValidateWeights:
+    def test_all_valid_does_not_raise(self):
+        _validate_weights(1.0, 1.0, 0.01, 0.0, 0.6)  # no raise
+
+    def test_negative_weight_raises(self):
+        with pytest.raises(ValueError, match="gene_weight must be >= 0"):
+            _validate_weights(-1.0, 1.0, 0.01, 0.0, 0.6)
+
+    def test_all_zero_raises(self):
+        with pytest.raises(ValueError, match="must be > 0"):
+            _validate_weights(0.0, 0.0, 0.0, 0.0, 0.6)
+
+    def test_sparsity_coef_above_one_raises(self):
+        with pytest.raises(ValueError, match="sparsity_coef must be in"):
+            _validate_weights(1.0, 1.0, 0.01, 0.0, 1.5)
+
+    def test_sparsity_coef_below_zero_raises(self):
+        with pytest.raises(ValueError, match="sparsity_coef must be in"):
+            _validate_weights(1.0, 1.0, 0.01, 0.0, -0.1)
+
+    def test_sparsity_coef_boundary_values_do_not_raise(self):
+        _validate_weights(1.0, 1.0, 0.01, 0.0, 0.0)  # no raise
+        _validate_weights(1.0, 1.0, 0.01, 0.0, 1.0)  # no raise
+
+
+class TestDefaultWeightsToLambdas:
+    def test_matches_hand_computed_values(self):
+        weights = {
+            "gene_weight": 2.0, "spot_weight": 4.0, "spatial_weight": 3.0,
+            "ratios_weight": 6.0, "sparsity_coef": 0.25,
+        }
+        result = _default_weights_to_lambdas(
+            weights, S=10, G=5, max_size=2, n_pairs=4, has_pairs=True,
+        )
+        assert result["l_a"] == pytest.approx(3.0)
+        assert result["l_g"] == pytest.approx(4.0)
+        assert result["l_i"] == pytest.approx(3.0)
+        assert result["l_sp"] == pytest.approx(0.5)
+        assert result["l_s"] == pytest.approx(3.75)
+
+    def test_has_pairs_false_gives_zero_l_s(self):
+        weights = {
+            "gene_weight": 1.0, "spot_weight": 1.0, "spatial_weight": 5.0,
+            "ratios_weight": 0.0, "sparsity_coef": 0.5,
+        }
+        result = _default_weights_to_lambdas(
+            weights, S=10, G=5, max_size=1, n_pairs=0, has_pairs=False,
+        )
+        assert result["l_s"] == 0.0
+
+    def test_sparsity_coef_extremes_fold_into_l_i(self):
+        weights = {
+            "gene_weight": 1.0, "spot_weight": 2.0, "spatial_weight": 0.0,
+            "ratios_weight": 0.0, "sparsity_coef": 1.0,
+        }
+        result = _default_weights_to_lambdas(
+            weights, S=10, G=5, max_size=1, n_pairs=0, has_pairs=False,
+        )
+        assert result["l_i"] == pytest.approx(0.0)
+
+        weights["sparsity_coef"] = 0.0
+        result = _default_weights_to_lambdas(
+            weights, S=10, G=5, max_size=1, n_pairs=0, has_pairs=False,
+        )
+        assert result["l_i"] == pytest.approx(2.0)
+
+
+class TestResolveLambdas:
+    _base_weights = {
+        "gene_weight": 1.0, "spot_weight": 1.0, "spatial_weight": 0.01,
+        "ratios_weight": 0.0, "sparsity_coef": 0.6,
+    }
+
+    def test_no_override_returns_computed_lambdas(self):
+        result = _resolve_lambdas(
+            self._base_weights, None, _default_weights_to_lambdas,
+            S=10, G=5, max_size=1, n_pairs=4, has_pairs=True,
+        )
+        expected = _default_weights_to_lambdas(
+            self._base_weights, S=10, G=5, max_size=1, n_pairs=4, has_pairs=True,
+        )
+        assert result == expected
+
+    def test_override_applies(self):
+        result = _resolve_lambdas(
+            self._base_weights, {"l_g": 99.0}, _default_weights_to_lambdas,
+            S=10, G=5, max_size=1, n_pairs=4, has_pairs=True,
+        )
+        assert result["l_g"] == 99.0
+
+    def test_unknown_lambda_key_raises(self):
+        with pytest.raises(ValueError, match="unknown keys"):
+            _resolve_lambdas(
+                self._base_weights, {"l_x": 1.0}, _default_weights_to_lambdas,
+                S=10, G=5, max_size=1, n_pairs=4, has_pairs=True,
+            )
+
+    def test_custom_callable_missing_key_raises(self):
+        def incomplete(weights, *, S, G, max_size, n_pairs, has_pairs):
+            return {"l_a": 0.0, "l_g": 0.0, "l_i": 0.0, "l_sp": 0.0}  # missing l_s
+
+        with pytest.raises(ValueError, match="must return all of"):
+            _resolve_lambdas(
+                self._base_weights, None, incomplete,
+                S=10, G=5, max_size=1, n_pairs=4, has_pairs=True,
+            )
+
+    def test_default_transform_no_pairs_does_not_warn(self, recwarn):
+        result = _resolve_lambdas(
+            self._base_weights, None, _default_weights_to_lambdas,
+            S=10, G=5, max_size=1, n_pairs=0, has_pairs=False,
+        )
+        assert result["l_s"] == 0.0
+        user_warnings = [w for w in recwarn if issubclass(w.category, UserWarning)]
+        assert len(user_warnings) == 0
+
+    def test_explicit_override_no_pairs_warns_and_zeroes(self):
+        with pytest.warns(UserWarning, match="no spatial neighbour pairs"):
+            result = _resolve_lambdas(
+                self._base_weights, {"l_s": 5.0}, _default_weights_to_lambdas,
+                S=10, G=5, max_size=1, n_pairs=0, has_pairs=False,
+            )
+        assert result["l_s"] == 0.0
+
+    def test_noncompliant_custom_callable_no_pairs_warns_and_zeroes(self):
+        def bad_transform(weights, *, S, G, max_size, n_pairs, has_pairs):
+            return {"l_a": 0.0, "l_g": 0.0, "l_i": 0.0, "l_sp": 0.0, "l_s": 3.0}
+
+        with pytest.warns(UserWarning, match="no spatial neighbour pairs"):
+            result = _resolve_lambdas(
+                self._base_weights, None, bad_transform,
+                S=10, G=5, max_size=1, n_pairs=0, has_pairs=False,
+            )
+        assert result["l_s"] == 0.0
+
+
+class TestDOTOptConfig:
+    def test_highres_default_weights_and_lambdas(self):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, ls_solution=False)
+        w = dot.opt_config["weights"]
+        assert w == {
+            "gene_weight": 1.0, "spot_weight": 1.0, "spatial_weight": 0.01,
+            "ratios_weight": 0.0, "sparsity_coef": 0.6,
+        }
+        assert dot.opt_config["max_size"] == 1
+        assert dot.opt_config["lambda_overrides"] == set()
+
+    def test_lowres_default_weights_and_lambdas(self):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, mode="lowres", ls_solution=False)
+        w = dot.opt_config["weights"]
+        assert w["spot_weight"] == 0.25
+        assert w["sparsity_coef"] == 0.4
+        assert dot.opt_config["max_size"] == 20
+
+    def test_spot_weight_default_depends_on_resolved_max_size(self):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, mode="lowres", max_size=1, ls_solution=False)
+        assert dot.opt_config["weights"]["spot_weight"] == 1.0
+
+    def test_explicit_weight_overrides_preset(self):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, spatial_weight=0.5, ls_solution=False)
+        assert dot.opt_config["weights"]["spatial_weight"] == 0.5
+
+    def test_invalid_mode_raises(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        with pytest.raises(ValueError, match="mode must be one of"):
+            DOT(spatial=spatial_adata, ref=ref_adata, mode="bogus", ls_solution=False)
+
+    def test_lambdas_override_tracked(self):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, lambdas={"l_g": 2.0}, ls_solution=False)
+        assert dot.opt_config["lambdas"]["l_g"] == 2.0
+        assert dot.opt_config["lambda_overrides"] == {"l_g"}
+
+    def test_custom_weights_to_lambdas_used(self):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+
+        def custom(weights, *, S, G, max_size, n_pairs, has_pairs):
+            return {"l_a": 0.0, "l_g": 0.0, "l_i": 0.0, "l_sp": 0.0, "l_s": 0.0}
+
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, weights_to_lambdas=custom, ls_solution=False)
+        assert dot.opt_config["lambdas"] == {"l_a": 0.0, "l_g": 0.0, "l_i": 0.0, "l_sp": 0.0, "l_s": 0.0}
+
+    def test_custom_weights_to_lambdas_missing_key_raises(self):
+        ref_adata, spatial_adata = _make_dot_inputs(with_pairs=True)
+
+        def incomplete(weights, *, S, G, max_size, n_pairs, has_pairs):
+            return {"l_a": 0.0, "l_g": 0.0, "l_i": 0.0, "l_sp": 0.0}
+
+        with pytest.raises(ValueError, match="must return all of"):
+            DOT(spatial=spatial_adata, ref=ref_adata, weights_to_lambdas=incomplete, ls_solution=False)
+
+
 class TestDOTInit:
     def test_anndata_inputs_produce_anndata_attributes(self, recwarn):
         ref_adata, spatial_adata = _make_dot_inputs()
@@ -296,6 +501,23 @@ class TestDOTFitOutputFormat:
         assert weights.shape == (spatial_adata.n_obs, len(dot.get_cell_types()))
         assert list(weights.index) == list(dot.spatial.obs_names)
         assert list(weights.columns) == dot.get_cell_types()
+
+    def test_fit_rejects_old_removed_params(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        with pytest.raises(TypeError):
+            dot.fit(mode="highres")
+
+    def test_lambda_override_actually_affects_fit(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+
+        dot_default = DOT(spatial=spatial_adata, ref=ref_adata, device="cpu")
+        dot_default.fit(iterations=5, verbose=False)
+
+        dot_override = DOT(spatial=spatial_adata, ref=ref_adata, lambdas={"l_g": 0.0}, device="cpu")
+        dot_override.fit(iterations=5, verbose=False)
+
+        assert not np.allclose(dot_default.get_weights().values, dot_override.get_weights().values)
 
     def test_get_weights_at_finer_level_has_more_columns(self):
         ref_adata, spatial_adata = _make_dot_inputs()
