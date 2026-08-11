@@ -787,3 +787,27 @@ class TestClusterWiseCosine:
         dot_cw.fit(iterations=30, verbose=False)
 
         assert _cluster_wise_mismatch(dot_cw) < _cluster_wise_mismatch(dot_default)
+
+    def test_batched_and_unbatched_cluster_weight_agree(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+
+        dot_single_batch = DOT(
+            spatial=spatial_adata, ref=ref_adata, cluster_weight=5.0, batch_size=1000, device="cpu",
+        )
+        dot_single_batch.fit(iterations=15, verbose=False)
+
+        dot_many_batches = DOT(
+            spatial=spatial_adata, ref=ref_adata, cluster_weight=5.0, batch_size=1, device="cpu",
+        )
+        dot_many_batches.fit(iterations=15, verbose=False)
+
+        assert np.allclose(
+            dot_single_batch.get_weights().values, dot_many_batches.get_weights().values, atol=1e-5,
+        )
+
+    def test_fit_with_cluster_weight_and_mixed_precision_runs(self):
+        ref_adata, spatial_adata = _make_dot_inputs()
+        dot = DOT(spatial=spatial_adata, ref=ref_adata, cluster_weight=1.0, device="cpu")
+        dot.fit(iterations=5, verbose=False, use_mixed_precision=True)
+        weights = dot.get_weights()
+        assert np.isfinite(weights.values).all()
