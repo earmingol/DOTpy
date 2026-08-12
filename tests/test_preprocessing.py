@@ -611,16 +611,18 @@ class TestPredefinedSubtypes:
     def test_output_matches_input_labels_and_order(self):
         obs = pd.DataFrame({
             "major": ["A", "B", "A", "B"],
-            "subtype": ["CD8_Naive", "Bmem", "CD8_Naive", "Bnaive"],
+            "subtype": ["CD8_Naive", "Bmem", "CD8_Other", "Bnaive"],
         })
-        # min_frac=0.0 and a generous k_heuristic make warnings structurally
-        # impossible; this test only checks passthrough.
-        result = predefined_subtypes(obs, ["major", "subtype"], min_frac=0.0, k_heuristic=lambda n: 999)
+        # min_frac=0.0 and a k_heuristic matching each major type's 2
+        # labels exactly make warnings structurally impossible; this test
+        # only checks passthrough.
+        result = predefined_subtypes(obs, ["major", "subtype"], min_frac=0.0, k_heuristic=lambda n: 2)
         pd.testing.assert_frame_equal(result, obs[["major", "subtype"]])
 
     def test_returns_all_levels_for_n_greater_than_two(self):
         obs = _consistent_3level_obs()
-        result = predefined_subtypes(obs, ["major", "meso", "fine"], min_frac=0.0, k_heuristic=lambda n: 999)
+        # Both major types have 4 cells and 4 distinct fine labels.
+        result = predefined_subtypes(obs, ["major", "meso", "fine"], min_frac=0.0, k_heuristic=lambda n: 4)
         pd.testing.assert_frame_equal(result, obs[["major", "meso", "fine"]])
 
     def test_categorical_subtype_returns_values_not_codes(self):
@@ -628,7 +630,8 @@ class TestPredefinedSubtypes:
             "major": ["A", "A", "B", "B"],
             "subtype": pd.Categorical(["A1", "A1", "B1", "B1"]),
         })
-        result = predefined_subtypes(obs, ["major", "subtype"], min_frac=0.0, k_heuristic=lambda n: 999)
+        # Both major types have 2 cells and 1 distinct label.
+        result = predefined_subtypes(obs, ["major", "subtype"], min_frac=0.0, k_heuristic=lambda n: 1)
         assert list(result["subtype"]) == ["A1", "A1", "B1", "B1"]
 
     def test_inconsistent_hierarchy_raises(self):
@@ -649,9 +652,10 @@ class TestPredefinedSubtypes:
         subcluster_size = 10
         min_frac = 0.025
         k_heuristic = _default_k_heuristic
-        # 2 balanced subtypes over 1000 cells is well within expected_k and
-        # well above min_frac for these explicit parameters.
-        obs = _make_obs({"A": [500, 500]})
+        # 2 balanced subtypes over 100 cells matches expected_k=2 exactly
+        # under the real default heuristic (neither over- nor
+        # under-clustered), and both are well above min_frac.
+        obs = _make_obs({"A": [50, 50]})
         predefined_subtypes(
             obs, ["major", "subtype"],
             subcluster_size=subcluster_size, min_frac=min_frac, k_heuristic=k_heuristic,
@@ -664,6 +668,14 @@ class TestPredefinedSubtypes:
         obs = _make_obs({"A": [100] * 10})  # 10 subtypes, 1000 cells
         expected_k = min(subcluster_size, max(1, int(np.round(k_heuristic(1000)))))
         with pytest.warns(UserWarning, match=rf"more than the ~{expected_k}"):
+            predefined_subtypes(obs, ["major", "subtype"], subcluster_size=subcluster_size, k_heuristic=k_heuristic)
+
+    def test_underclustering_warns_when_count_below_expected_k(self):
+        subcluster_size = 10
+        k_heuristic = _default_k_heuristic
+        obs = _make_obs({"A": [1000]})  # 1 subtype, well under expected_k
+        expected_k = min(subcluster_size, max(1, int(np.round(k_heuristic(1000)))))
+        with pytest.warns(UserWarning, match=rf"fewer than the ~{expected_k}"):
             predefined_subtypes(obs, ["major", "subtype"], subcluster_size=subcluster_size, k_heuristic=k_heuristic)
 
     def test_subcluster_size_caps_expected_k_below_heuristic(self):
@@ -689,14 +701,21 @@ class TestPredefinedSubtypes:
 
     def test_min_frac_warns_for_undersized_subtype(self):
         min_frac = 0.025
+        # k_heuristic pinned to 2 so expected_k matches the 2 labels
+        # exactly, isolating the min_frac warning.
         obs = _make_obs({"A": [990, 10]})  # 10/1000 = 1%, under min_frac
         with pytest.warns(UserWarning, match=r"below min_frac"):
-            predefined_subtypes(obs, ["major", "subtype"], min_frac=min_frac)
+            predefined_subtypes(obs, ["major", "subtype"], min_frac=min_frac, k_heuristic=lambda n: 2)
 
     def test_min_frac_zero_disables_size_warning(self, recwarn):
         subcluster_size = 10
         k_heuristic = _default_k_heuristic
-        obs = _make_obs({"A": [990, 10]})
+        # 100 total cells matches expected_k=2 exactly for these 2 labels,
+        # clearing the over-/under-clustering warnings. The 2-cell label is
+        # 2% of the total, genuinely below the real default min_frac=0.025
+        # (2.5%) -- so this only passes because min_frac=0.0 is actually
+        # doing something, not because nothing would have warned anyway.
+        obs = _make_obs({"A": [98, 2]})
         predefined_subtypes(
             obs, ["major", "subtype"],
             min_frac=0.0, subcluster_size=subcluster_size, k_heuristic=k_heuristic,
@@ -704,11 +723,11 @@ class TestPredefinedSubtypes:
         assert len(recwarn) == 0
 
     def test_multiple_major_types_evaluated_independently(self):
-        obs_a = _make_obs({"A": [100] * 10})  # 10 subtypes
-        obs_b = _make_obs({"B": [500, 500]})  # 2 subtypes
+        obs_a = _make_obs({"A": [100] * 10})  # 10 labels, over-clustered vs expected_k=5
+        obs_b = _make_obs({"B": [200] * 5})   # 5 labels, matches expected_k=5 exactly
         obs = pd.concat([obs_a, obs_b], ignore_index=True)
         # Fixed subcluster_size/k_heuristic give expected_k=5 for both major
-        # types regardless of cell count: A (10 subtypes) must warn, B (2)
+        # types regardless of cell count: A (10 labels) must warn, B (5)
         # must not. min_frac=0.0 keeps the size warning fully out of scope.
         with pytest.warns(UserWarning) as record:
             predefined_subtypes(
@@ -737,7 +756,9 @@ class TestPredefinedSubtypes:
         assert "'meso'" not in messages[0]
 
     def test_verbose_prints_summary(self, capsys):
-        obs = _make_obs({"A": [500, 500]})
+        # 100 total cells matches expected_k=2 exactly for these 2 labels,
+        # avoiding an incidental under-clustering warning.
+        obs = _make_obs({"A": [50, 50]})
         predefined_subtypes(obs, ["major", "subtype"], verbose=True)
         out = capsys.readouterr().out
         assert "'major'='A'" in out
@@ -746,7 +767,7 @@ class TestPredefinedSubtypes:
         assert "expected" in out
 
     def test_verbose_false_prints_nothing(self, capsys):
-        obs = _make_obs({"A": [500, 500]})
+        obs = _make_obs({"A": [50, 50]})
         predefined_subtypes(obs, ["major", "subtype"], verbose=False)
         out = capsys.readouterr().out
         assert out == ""
@@ -923,11 +944,13 @@ class TestSummarizeSubtypes:
 
     def test_composes_with_predefined_subtypes_output(self):
         # repeat the fixture 4x so every fine-level group has 4 cells,
-        # comfortably above the <3-cell warning threshold.
+        # comfortably above the <3-cell warning threshold. Each major type
+        # now has 16 cells and 4 distinct fine labels, matched exactly by
+        # k_heuristic to avoid an incidental under-clustering warning.
         obs_wide = pd.concat([_consistent_3level_obs()] * 4, ignore_index=True)
         X = _make_expression(len(obs_wide), 6, seed=13)
         labels = predefined_subtypes(
-            obs_wide, ["major", "meso", "fine"], min_frac=0.0, k_heuristic=lambda n: 999
+            obs_wide, ["major", "meso", "fine"], min_frac=0.0, k_heuristic=lambda n: 4
         )
         summary = summarize_subtypes(X, labels)
         assert list(summary["hierarchy"].columns) == ["major", "meso", "fine"]
@@ -1215,14 +1238,14 @@ class TestSetupReference:
         assert r_str.uns["ratios"] == r_list.uns["ratios"]
 
     def test_predefined_path_output_structure(self, recwarn):
-        # kws_predefined overrides k_heuristic so the overclustering warning
-        # can't fire regardless of cell counts -- deterministic, unlike
-        # relying on the default heuristic happening to clear the count.
+        # kws_predefined overrides k_heuristic to match the 2 labels each
+        # major type actually has, deterministically clearing both the
+        # over- and under-clustering warnings regardless of cell counts.
         obs = _make_obs({"T0": [25, 25], "T1": [25, 25]})
         adata = _make_ref_adata(obs, n_genes=20, seed=2)
         result = setup_reference(
             adata, cell_type_key=["major", "subtype"], max_input_genes=100, min_frac=0.0,
-            kws_predefined={"k_heuristic": lambda n: 999},
+            kws_predefined={"k_heuristic": lambda n: 2},
         )
         assert list(result.obs.columns) == ["major", "subtype"]
         assert set(result.obs["subtype"]) == {"T0_0", "T0_1", "T1_0", "T1_1"}
@@ -1240,9 +1263,12 @@ class TestSetupReference:
             "fine": fine,
         })
         adata = _make_ref_adata(obs, n_genes=20, seed=3)
+        # k_heuristic overridden to match the 4 distinct fine labels each
+        # cell_type actually has, clearing both the over- and
+        # under-clustering warnings deterministically.
         result = setup_reference(
             adata, cell_type_key=["cell_type", "meso", "fine"], max_input_genes=100, min_frac=0.0,
-            kws_predefined={"k_heuristic": lambda n: 999},
+            kws_predefined={"k_heuristic": lambda n: 4},
         )
         assert list(result.obs.columns) == ["cell_type", "meso", "fine"]
         assert list(result.obs_names) == list(result.obs["fine"])
@@ -1369,11 +1395,15 @@ class TestSetupReference:
         assert result.shape[0] >= 1
 
     def test_kws_predefined_k_heuristic_silences_overclustering_warning(self, recwarn):
+        # Default k_heuristic on 20 cells gives expected_k=1, so the 4
+        # labels here would normally overcluster; overriding to match the
+        # 4 labels exactly proves the override is wired through (and,
+        # since the check is symmetric, also avoids under-clustering).
         obs = _make_obs({"T0": [5, 5, 5, 5]})
         adata = _make_ref_adata(obs, n_genes=20, seed=16)
         setup_reference(
             adata, cell_type_key=["major", "subtype"], max_input_genes=100, min_frac=0.0,
-            kws_predefined={"k_heuristic": lambda n: 999},
+            kws_predefined={"k_heuristic": lambda n: 4},
         )
         assert len(recwarn) == 0
 

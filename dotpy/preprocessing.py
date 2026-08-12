@@ -634,52 +634,15 @@ def predefined_subtypes(
         that group's cell count, or whose finest-level labels fall below
         min_frac of that group's cells.
     """
-    if subcluster_size < 1:
-        raise ValueError(f"subcluster_size must be >= 1, got {subcluster_size}.")
-
-    check_subtype_consistency(obs, level_keys)
-
-    coarsest_key = level_keys[0]
-    finest_key = level_keys[-1]
-    for coarse_val, group in obs.groupby(coarsest_key, observed=True):
-        n_cells = len(group)
-
-        # Same K formula kmeans_define_subtypes uses, so this flags a
-        # finest-level label count finer than what its defaults would
-        # produce for this many cells.
-        expected_k = min(subcluster_size, max(1, int(np.round(k_heuristic(n_cells)))))
-
-        sizes = group.groupby(finest_key, observed=True).size()
-        n_labels = len(sizes)
-
-        if n_labels > expected_k:
-            warnings.warn(
-                f"'{coarsest_key}'='{coarse_val}' has {n_labels} distinct "
-                f"'{finest_key}' labels, more than the ~{expected_k} "
-                f"kmeans_define_subtypes would produce by default for "
-                f"{n_cells} cells.",
-                UserWarning,
-                stacklevel=find_stack_level(),
-            )
-
-        small = sizes[sizes < min_frac * n_cells]
-        if len(small) > 0:
-            warnings.warn(
-                f"'{coarsest_key}'='{coarse_val}' has {len(small)} "
-                f"'{finest_key}' label(s) below min_frac={min_frac} of "
-                f"its {n_cells} cells: {small.index.tolist()}.",
-                UserWarning,
-                stacklevel=find_stack_level(),
-            )
-
-        if verbose:
-            print(
-                f"  '{coarsest_key}'='{coarse_val}', '{finest_key}': "
-                f"{n_labels} labels (expected ~{expected_k}), "
-                f"sizes {int(sizes.min())}-{int(sizes.max())}, "
-                f"{n_cells} cells"
-            )
-
+    plan_subtype_refinement(
+        obs, level_keys,
+        subcluster_size=subcluster_size,
+        min_frac=min_frac,
+        k_heuristic=k_heuristic,
+        warn=True,
+        return_counts=False,
+        verbose=verbose,
+    )
     return obs[level_keys].copy()
 
 
