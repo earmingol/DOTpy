@@ -4,6 +4,7 @@ Preprocessing utilities for DOT algorithm - R-compatible version
 Memory-efficient implementation with sparse matrix support.
 """
 
+import heapq
 import warnings
 
 import numpy as np
@@ -185,6 +186,46 @@ def _default_k_heuristic(n_cells: int) -> float:
     return 2 * np.log(n_cells) - 7
 
 
+def _expected_k(n_cells: int, subcluster_size: int, k_heuristic: Callable[[int], float]) -> int:
+    """Heuristic subtype count for n_cells, capped at subcluster_size and floored at 1."""
+    return min(subcluster_size, max(1, int(np.round(k_heuristic(n_cells)))))
+
+
+def _huntington_hill_apportion(weights: Dict[str, int], budget: int) -> Dict[str, int]:
+    """
+    Allocate `budget` discrete units across groups in `weights`, proportional
+    to each group's weight, guaranteeing every group at least 1 unit.
+
+    Implements the Huntington-Hill method
+    (https://en.wikipedia.org/wiki/Huntington%E2%80%93Hill_method).
+    """
+    if not weights:
+        raise ValueError("weights must not be empty.")
+    if any(w <= 0 for w in weights.values()):
+        raise ValueError(f"All weights must be positive, got {weights}.")
+    if budget < len(weights):
+        raise ValueError(
+            f"budget ({budget}) must be >= the number of groups "
+            f"({len(weights)}) so every group can get its guaranteed unit."
+        )
+
+    seats = {label: 1 for label in weights}
+
+    def priority(label):
+        s = seats[label]
+        return weights[label] / (s * (s + 1)) ** 0.5
+
+    heap = [(-priority(label), label) for label in weights]
+    heapq.heapify(heap)
+
+    for _ in range(budget - len(weights)):
+        _, label = heapq.heappop(heap)
+        seats[label] += 1
+        heapq.heappush(heap, (-priority(label), label))
+
+    return seats
+
+
 def kmeans_define_subtypes(
     X,
     annotations: np.ndarray,
@@ -328,7 +369,7 @@ def kmeans_define_subtypes(
         X_ct = X[sampled_indices]
 
         # Heuristic target subtype count, capped at subcluster_size.
-        K = min(subcluster_size, max(1, int(np.round(k_heuristic(len(sampled_indices))))))
+        K = _expected_k(len(sampled_indices), subcluster_size, k_heuristic)
 
         # Skip clustering for too few cells for more than one subtype
         if K <= 1:
@@ -397,6 +438,145 @@ def kmeans_define_subtypes(
         annotations_key: annotations,
         subtype_key: pd.Series(labels_out, dtype=object),
     })
+
+
+def plan_subtype_refinement(
+    obs: pd.DataFrame,
+    level_keys: List[str],
+    subcluster_size: int = 10,
+    min_frac: float = 0.025,
+    k_heuristic: Callable[[int], float] = _default_k_heuristic,
+    warn: bool = True,
+    return_counts: bool = False,
+    verbose: bool = False,
+) -> Optional[pd.DataFrame]:
+    """
+    Diagnose over-/under-clustering in a predefined subtype hierarchy
+    against kmeans_define_subtypes's heuristic, and optionally compute how
+    many further sub-clusters each existing finest-level label would be
+    apportioned if under-clustered major types were refined.
+
+    Parameters
+    ----------
+    obs : pd.DataFrame
+        Table containing the annotation columns, e.g. adata.obs.
+    level_keys : list of str
+        Column names in obs, ordered from coarsest (e.g. major cell type)
+        to finest. Must have at least 2 entries.
+    subcluster_size : int
+        Same meaning as in kmeans_define_subtypes. Used to compute the
+        expected label count per coarsest-level group. Must be >= 1.
+    min_frac : float
+        Same meaning as in kmeans_define_subtypes. Used only to flag
+        undersized labels below, never to drop them.
+    k_heuristic : callable
+        Same meaning as in kmeans_define_subtypes. Used to compute the
+        expected label count per coarsest-level group.
+    warn : bool
+        Emit the over-/under-clustering and small-label warnings described
+        below. Set False to compute return_counts silently, e.g. when a
+        caller already warned about the same hierarchy moments earlier.
+    return_counts : bool
+        Compute and return the per-finest-label DataFrame described below.
+        When False, returns None and skips that computation entirely.
+    verbose : bool
+        Print a summary of finest-level label count, size range, and
+        expected label count for every coarsest-level group.
+
+    Returns
+    -------
+    pd.DataFrame or None
+        None unless return_counts is True. One row per
+        existing finest-level label, with columns level_keys, 
+        n_cells (cells with that label),
+        current_k (number of finest labels in corresponding coarsest-level group),
+        expected_k (number of labels expected in that coarsest-level group, 
+        based on k_heuristic and subcluster_size), and budget
+        (its Huntington-Hill-apportioned sub-cluster count if its major
+        type were refined, always >= 1, and equal to 1 throughout a
+        major type that isn't under-clustered).
+
+    Raises
+    ------
+    ValueError
+        If subcluster_size is < 1, or propagated from
+        check_subtype_consistency.
+
+    Warns
+    -----
+    UserWarning
+        For each coarsest-level group whose finest-level label count
+        differs from what kmeans_define_subtypes would produce by default
+        for that group's cell count (either direction), or whose
+        finest-level labels fall below min_frac of that group's cells.
+        Suppressed entirely when warn is False.
+    """
+    if subcluster_size < 1:
+        raise ValueError(f"subcluster_size must be >= 1, got {subcluster_size}.")
+
+    check_subtype_consistency(obs, level_keys)
+
+    coarsest_key = level_keys[0]
+    finest_key = level_keys[-1]
+
+    row_blocks = []
+    for coarse_val, group in obs.groupby(coarsest_key, observed=True):
+        n_cells = len(group)
+        expected_k = _expected_k(n_cells, subcluster_size, k_heuristic)
+
+        sizes = group.groupby(finest_key, observed=True).size()
+        n_labels = len(sizes)
+
+        if warn and n_labels > expected_k:
+            warnings.warn(
+                f"'{coarsest_key}'='{coarse_val}' has {n_labels} distinct "
+                f"'{finest_key}' labels, more than the ~{expected_k} "
+                f"kmeans_define_subtypes would produce by default for "
+                f"{n_cells} cells.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+
+        if warn and n_labels < expected_k:
+            warnings.warn(
+                f"'{coarsest_key}'='{coarse_val}' has {n_labels} distinct "
+                f"'{finest_key}' labels, fewer than the ~{expected_k} "
+                f"kmeans_define_subtypes would produce by default for "
+                f"{n_cells} cells.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+
+        small = sizes[sizes < min_frac * n_cells]
+        if warn and len(small) > 0:
+            warnings.warn(
+                f"'{coarsest_key}'='{coarse_val}' has {len(small)} "
+                f"'{finest_key}' label(s) below min_frac={min_frac} of "
+                f"its {n_cells} cells: {small.index.tolist()}.",
+                UserWarning,
+                stacklevel=find_stack_level(),
+            )
+
+        if verbose:
+            print(
+                f"  '{coarsest_key}'='{coarse_val}', '{finest_key}': "
+                f"{n_labels} labels (expected ~{expected_k}), "
+                f"sizes {int(sizes.min())}-{int(sizes.max())}, "
+                f"{n_cells} cells"
+            )
+
+        if return_counts:
+            budget_map = _huntington_hill_apportion(sizes.to_dict(), max(expected_k, n_labels))
+            block = group[level_keys].drop_duplicates(subset=finest_key).reset_index(drop=True)
+            block["n_cells"] = block[finest_key].map(sizes)
+            block["current_k"] = n_labels
+            block["expected_k"] = expected_k
+            block["budget"] = block[finest_key].map(budget_map)
+            row_blocks.append(block)
+
+    if return_counts:
+        return pd.concat(row_blocks, ignore_index=True)
+    return None
 
 
 def predefined_subtypes(
@@ -469,7 +649,7 @@ def predefined_subtypes(
         # produce for this many cells.
         expected_k = min(subcluster_size, max(1, int(np.round(k_heuristic(n_cells)))))
 
-        sizes = group[finest_key].value_counts()
+        sizes = group.groupby(finest_key, observed=True).size()
         n_labels = len(sizes)
 
         if n_labels > expected_k:
