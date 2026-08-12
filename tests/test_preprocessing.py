@@ -325,6 +325,26 @@ class TestKmeansDefineSubtypes:
         n_assigned = int(sum(lab is not None for lab in df["subtype"]))
         assert n_assigned <= 50
 
+    def test_min_frac_uses_sampled_count_not_full_major_type_size(self):
+        # 2000 true cells, capped to 200 sampled. min_frac=0.025 should
+        # give a noise floor of 0.025*200=5 (computed from what was
+        # actually clustered) -- not 0.025*2000=50 (the full major type).
+        # The ~20-cell rare cluster clears 5 comfortably but would be
+        # dropped as noise under the much larger, wrong threshold, so
+        # nothing being dropped here pins the correct denominator.
+        background = _make_expression(1800, 20, seed=0)
+        rare = _make_expression(200, 20, seed=100)
+        rare[:, :5] += 50  # shift a block of genes so it's clearly separable
+        X = np.vstack([background, rare])
+        annotations = np.array(["A"] * 2000)
+
+        df = kmeans_define_subtypes(
+            X, annotations, random_state=0, k_heuristic=lambda n: 2,
+            min_frac=0.025, max_cells_per_type=200,
+        )
+        assert int(df["subtype"].notna().sum()) == 200
+        assert set(df["subtype"].dropna()) == {"A_0", "A_1"}
+
     def test_custom_name_sep(self):
         X = _make_expression(300, 20, seed=5)
         annotations = np.array(["A"] * 300)

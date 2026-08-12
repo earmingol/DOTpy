@@ -141,7 +141,7 @@ def _kmeans_subcluster(
     X_ct: np.ndarray,
     gene_indices: np.ndarray,
     K: int,
-    min_frac: float = 0.025,
+    min_cells: float,
     random_state: int = 42
 ) -> np.ndarray:
     """K-means clustering with small cluster filtering."""
@@ -168,9 +168,8 @@ def _kmeans_subcluster(
 
     labels = km.fit_predict(X_subset)
 
-    n_cells = len(labels)
     unique_labels, counts = np.unique(labels, return_counts=True)
-    noise_mask = counts < (min_frac * n_cells)
+    noise_mask = counts < min_cells
     noise_clusters = unique_labels[noise_mask]
 
     if len(noise_clusters) > 0:
@@ -398,7 +397,7 @@ def kmeans_define_subtypes(
             X_ct=X_ct,
             gene_indices=kmeans_genes,
             K=K,
-            min_frac=min_frac,
+            min_cells=min_frac * len(sampled_indices),
             random_state=random_state,
         )
 
