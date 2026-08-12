@@ -10,10 +10,13 @@ from scipy.sparse import csr_matrix, issparse
 from dotpy.preprocessing import (
     _de_scores_logfc_rank,
     _default_k_heuristic,
+    _expected_k,
+    _huntington_hill_apportion,
     _select_kmeans_genes,
     _symmetric_pairs_matrix,
     check_subtype_consistency,
     kmeans_define_subtypes,
+    plan_subtype_refinement,
     predefined_subtypes,
     select_de_genes,
     setup_reference,
@@ -119,6 +122,88 @@ class TestCheckSubtypeConsistency:
             "subtype": ["A1", "A1", "B1", "B2"],
         })
         check_subtype_consistency(obs, ["major", "subtype"])  # no raise
+
+
+class TestExpectedK:
+    def test_matches_rounded_heuristic_when_within_cap(self):
+        assert _expected_k(300, 10, _default_k_heuristic) == round(_default_k_heuristic(300))
+
+    def test_caps_at_subcluster_size(self):
+        assert _expected_k(10_000_000, 3, _default_k_heuristic) == 3
+
+    def test_floors_at_one(self):
+        assert _expected_k(5, 10, _default_k_heuristic) == 1
+
+    def test_uses_supplied_k_heuristic_not_default(self):
+        assert _expected_k(100, 10, lambda n: 7.0) == 7
+
+    def test_rounds_half_to_even(self):
+        # np.round uses banker's rounding: 2.5 -> 2, 3.5 -> 4.
+        assert _expected_k(1, 10, lambda n: 2.5) == 2
+        assert _expected_k(1, 10, lambda n: 3.5) == 4
+
+
+class TestHuntingtonHillApportion:
+    def test_every_group_gets_at_least_one(self):
+        result = _huntington_hill_apportion({"A": 1000, "B": 1}, 5)
+        assert result["A"] >= 1
+        assert result["B"] >= 1
+
+    @pytest.mark.parametrize("weights,budget", [
+        ({"A": 500, "B": 300, "C": 50, "D": 20}, 8),
+        ({"A": 10, "B": 10, "C": 10}, 6),
+        ({"A": 100}, 5),
+    ])
+    def test_budget_is_fully_allocated(self, weights, budget):
+        result = _huntington_hill_apportion(weights, budget)
+        assert sum(result.values()) == budget
+
+    def test_no_change_when_budget_equals_group_count(self):
+        weights = {"A": 500, "B": 300, "C": 50, "D": 20}
+        result = _huntington_hill_apportion(weights, len(weights))
+        assert result == {label: 1 for label in weights}
+
+    def test_does_not_give_all_extra_to_largest(self):
+        # 4 extra units beyond the guaranteed 1 each; A is by far the
+        # largest but should not take all 4.
+        result = _huntington_hill_apportion({"A": 500, "B": 300, "C": 50, "D": 20}, 8)
+        assert result == {"A": 4, "B": 2, "C": 1, "D": 1}
+        assert result["A"] < 5
+
+    def test_single_leftover_unit_goes_to_current_top_priority(self):
+        # Only 1 extra unit beyond the guaranteed 1 each -- goes to the
+        # clear-largest group, everyone else stays at their guaranteed 1.
+        result = _huntington_hill_apportion({"A": 100, "B": 10, "C": 5}, 4)
+        assert result == {"A": 2, "B": 1, "C": 1}
+
+    def test_single_group_gets_full_budget(self):
+        assert _huntington_hill_apportion({"A": 100}, 5) == {"A": 5}
+
+    def test_equal_weights_split_evenly(self):
+        result = _huntington_hill_apportion({"A": 10, "B": 10, "C": 10}, 6)
+        assert result == {"A": 2, "B": 2, "C": 2}
+
+    def test_larger_weight_never_gets_fewer_seats(self):
+        result = _huntington_hill_apportion({"A": 100, "B": 50, "C": 25}, 14)
+        assert result["A"] > result["B"] > result["C"]
+
+    def test_returns_same_keys_as_input(self):
+        weights = {"A": 500, "B": 300, "C": 50, "D": 20}
+        result = _huntington_hill_apportion(weights, 8)
+        assert set(result.keys()) == set(weights.keys())
+
+    def test_empty_weights_raises(self):
+        with pytest.raises(ValueError, match="weights must not be empty"):
+            _huntington_hill_apportion({}, 1)
+
+    @pytest.mark.parametrize("bad_weight", [0, -1])
+    def test_nonpositive_weight_raises(self, bad_weight):
+        with pytest.raises(ValueError, match="must be positive"):
+            _huntington_hill_apportion({"A": 10, "B": bad_weight}, 3)
+
+    def test_budget_below_group_count_raises(self):
+        with pytest.raises(ValueError, match="budget"):
+            _huntington_hill_apportion({"A": 10, "B": 10, "C": 10}, 2)
 
 
 class TestSelectKmeansGenes:
@@ -366,6 +451,160 @@ class TestKmeansDefineSubtypes:
         annotations = np.array(["A"] * 60)
         with pytest.raises(ValueError, match="max_cells_per_type"):
             kmeans_define_subtypes(X, annotations, max_cells_per_type=max_cells_per_type, random_state=0)
+
+
+class TestPlanSubtypeRefinement:
+    def test_return_counts_false_returns_none(self):
+        obs = _make_obs({"A": [500, 500]})
+        assert plan_subtype_refinement(obs, ["major", "subtype"], warn=False) is None
+
+    def test_return_counts_true_returns_dataframe_with_expected_columns(self):
+        obs = _make_obs({"A": [500, 500], "B": [300, 300, 300]})
+        result = plan_subtype_refinement(obs, ["major", "subtype"], warn=False, return_counts=True)
+        assert list(result.columns) == ["major", "subtype", "n_cells", "current_k", "expected_k", "budget"]
+        assert len(result) == 5  # 2 + 3 distinct subtype labels
+
+    def test_no_warning_when_labels_match_expected_k(self, recwarn):
+        # k_heuristic pinned to 2 so expected_k == the actual 2 labels
+        # exactly -- neither over- nor under-clustered -- and 500/500 is
+        # well above min_frac, so no small-label warning either.
+        obs = _make_obs({"A": [500, 500]})
+        plan_subtype_refinement(obs, ["major", "subtype"], k_heuristic=lambda n: 2, subcluster_size=10)
+        assert len(recwarn) == 0
+
+    def test_overclustering_warns(self):
+        subcluster_size = 10
+        k_heuristic = _default_k_heuristic
+        obs = _make_obs({"A": [100] * 10})  # 10 subtypes, 1000 cells
+        expected_k = min(subcluster_size, max(1, int(np.round(k_heuristic(1000)))))
+        with pytest.warns(UserWarning, match=rf"more than the ~{expected_k}"):
+            plan_subtype_refinement(obs, ["major", "subtype"], subcluster_size=subcluster_size, k_heuristic=k_heuristic)
+
+    def test_underclustering_warns(self):
+        obs = _make_obs({"A": [1000]})  # 1 subtype only
+        with pytest.warns(UserWarning, match=r"fewer than the ~5"):
+            plan_subtype_refinement(obs, ["major", "subtype"], k_heuristic=lambda n: 5, subcluster_size=10)
+
+    def test_min_frac_warns_for_undersized_label(self):
+        # k_heuristic pinned to 2 so expected_k matches the 2 labels
+        # exactly -- isolates the min_frac warning from the
+        # over-/under-clustering ones.
+        obs = _make_obs({"A": [990, 10]})  # 10/1000 = 1%, under min_frac
+        with pytest.warns(UserWarning, match=r"below min_frac"):
+            plan_subtype_refinement(obs, ["major", "subtype"], min_frac=0.025, k_heuristic=lambda n: 2)
+
+    def test_warn_flag_gates_all_warnings(self):
+        # This scenario triggers both the under-clustering and small-label
+        # warnings at once.
+        kwargs = dict(k_heuristic=lambda n: 5, subcluster_size=10, min_frac=0.025)
+        obs = _make_obs({"A": [990, 10]})
+        with pytest.warns(UserWarning) as record:
+            plan_subtype_refinement(obs, ["major", "subtype"], warn=True, **kwargs)
+        assert len(record) == 2
+
+    def test_warn_false_suppresses_all_warnings(self, recwarn):
+        kwargs = dict(k_heuristic=lambda n: 5, subcluster_size=10, min_frac=0.025)
+        obs = _make_obs({"A": [990, 10]})
+        plan_subtype_refinement(obs, ["major", "subtype"], warn=False, **kwargs)
+        assert len(recwarn) == 0
+
+    def test_multiple_major_types_evaluated_independently(self):
+        obs_a = _make_obs({"A": [100] * 10})  # 10 labels, over-clustered vs expected_k=5
+        obs_b = _make_obs({"B": [200] * 5})   # 5 labels, matches expected_k=5 exactly
+        obs = pd.concat([obs_a, obs_b], ignore_index=True)
+        with pytest.warns(UserWarning) as record:
+            plan_subtype_refinement(
+                obs, ["major", "subtype"],
+                subcluster_size=5, k_heuristic=lambda n: 5, min_frac=0.0,
+            )
+        messages = [str(w.message) for w in record]
+        assert any("'A'" in m for m in messages)
+        assert not any("'B'" in m for m in messages)
+
+    def test_only_finest_level_checked_against_coarsest(self):
+        obs = pd.DataFrame({
+            "major": ["T"] * 1000,
+            "meso": sum([[f"T_m{i}"] * 100 for i in range(10)], []),
+            "fine": sum([[f"T_f{i}"] * 100 for i in range(10)], []),
+        })
+        with pytest.warns(UserWarning) as record:
+            plan_subtype_refinement(obs, ["major", "meso", "fine"], subcluster_size=10, k_heuristic=lambda n: 5)
+        messages = [str(w.message) for w in record]
+        assert len(messages) == 1
+        assert "'fine'" in messages[0]
+        assert "'meso'" not in messages[0]
+
+    def test_inconsistent_hierarchy_raises(self):
+        obs = pd.DataFrame({"major": ["A", "B"], "subtype": ["S1", "S1"]})
+        with pytest.raises(ValueError, match="Inconsistent hierarchy"):
+            plan_subtype_refinement(obs, ["major", "subtype"])
+
+    @pytest.mark.parametrize("subcluster_size", [0, -1])
+    def test_subcluster_size_below_one_raises(self, subcluster_size):
+        obs = _make_obs({"A": [10, 10]})
+        with pytest.raises(ValueError, match="subcluster_size"):
+            plan_subtype_refinement(obs, ["major", "subtype"], subcluster_size=subcluster_size)
+
+    def test_budget_sums_to_max_expected_k_and_current_k_per_major_type(self):
+        obs_a = _make_obs({"A": [500, 500]})  # under-clustered: 2 labels < expected_k=5
+        obs_b = _make_obs({"B": [100] * 10})  # over-clustered: 10 labels > expected_k=5
+        obs = pd.concat([obs_a, obs_b], ignore_index=True)
+        plan = plan_subtype_refinement(
+            obs, ["major", "subtype"],
+            k_heuristic=lambda n: 5, subcluster_size=10, min_frac=0.0, warn=False, return_counts=True,
+        )
+        sums = plan.groupby("major")["budget"].sum()
+        assert sums["A"] == 5
+        assert sums["B"] == 10
+
+    def test_not_underclustered_major_type_has_budget_one_everywhere(self):
+        obs = _make_obs({"A": [500, 500]})
+        plan = plan_subtype_refinement(
+            obs, ["major", "subtype"], k_heuristic=lambda n: 1, subcluster_size=10, warn=False, return_counts=True,
+        )
+        assert (plan["budget"] == 1).all()
+
+    def test_underclustered_major_type_apportions_by_size(self):
+        obs = _make_obs({"A": [800, 200]})
+        plan = plan_subtype_refinement(
+            obs, ["major", "subtype"],
+            k_heuristic=lambda n: 6, subcluster_size=10, warn=False, return_counts=True,
+        ).set_index("subtype")
+        assert plan["budget"].sum() == 6
+        assert (plan["budget"] >= 1).all()
+        assert plan.loc["A_0", "budget"] > plan.loc["A_1", "budget"]
+
+    def test_three_level_hierarchy_preserves_all_level_keys_in_output(self):
+        obs = _consistent_3level_obs()
+        plan = plan_subtype_refinement(obs, ["major", "meso", "fine"], warn=False, return_counts=True)
+        assert list(plan.columns[:3]) == ["major", "meso", "fine"]
+        plan = plan.set_index("fine")
+        assert plan.loc["A1a", "meso"] == "A1"
+        assert plan.loc["B2b", "meso"] == "B2"
+        assert plan.loc["A1a", "major"] == "A"
+        assert plan.loc["B2b", "major"] == "B"
+
+    def test_n_cells_matches_actual_label_sizes(self):
+        obs = _make_obs({"A": [30, 70]})
+        plan = plan_subtype_refinement(obs, ["major", "subtype"], warn=False, return_counts=True).set_index("subtype")
+        assert plan.loc["A_0", "n_cells"] == 30
+        assert plan.loc["A_1", "n_cells"] == 70
+
+    def test_current_k_and_expected_k_repeat_correctly_within_major_type(self):
+        obs = _make_obs({"A": [100, 100, 100]})  # 3 distinct labels
+        plan = plan_subtype_refinement(
+            obs, ["major", "subtype"],
+            k_heuristic=lambda n: 7, subcluster_size=10, warn=False, return_counts=True,
+        )
+        assert (plan["current_k"] == 3).all()
+        assert (plan["expected_k"] == 7).all()
+
+    def test_verbose_prints_summary(self, capsys):
+        obs = _make_obs({"A": [500, 500]})
+        plan_subtype_refinement(obs, ["major", "subtype"], warn=False, verbose=True)
+        out = capsys.readouterr().out
+        assert "'major'='A'" in out
+        assert "'subtype'" in out
 
 
 class TestPredefinedSubtypes:
