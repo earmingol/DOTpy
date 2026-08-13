@@ -655,6 +655,189 @@ def predefined_subtypes(
     return obs[level_keys].copy()
 
 
+def refine_predefined_subtypes(
+    X,
+    obs: pd.DataFrame,
+    level_keys: List[str],
+    plan: pd.DataFrame,
+    min_frac: float = 0.04,
+    th_inner_logfold: float = 0.75,
+    max_genes: int = 500,
+    max_cells_per_label: int = 10000,
+    name_sep: str = "_",
+    random_state: int = 42,
+    verbose: bool = False,
+) -> pd.DataFrame:
+    """
+    Further sub-cluster the existing finest-level labels of under-clustered
+    major types, using the budget from plan_subtype_refinement.
+
+    For each major type with at least one label whose budget exceeds 1,
+    genes are narrowed once for the whole major type (comparing it against
+    every other major type, the same comparison kmeans_define_subtypes
+    uses for its own top-level clustering) and that gene space is shared
+    by every label being refined within it. Labels with budget == 1
+    (including every label of a major type with none flagged) are passed
+    through unchanged, aside from the naming suffix.
+
+    Parameters
+    ----------
+    X : array-like or sparse matrix
+        Cell x gene expression matrix, row-aligned with obs.
+    obs : pd.DataFrame
+        Table containing the annotation columns, e.g. predefined_subtypes's
+        output.
+    level_keys : list of str
+        Column names in obs, ordered from coarsest to finest. Must match
+        the level_keys plan was built from.
+    plan : pd.DataFrame
+        plan_subtype_refinement's output with return_counts=True: one row
+        per existing finest-level label, including its budget.
+    min_frac : float
+        Minimum fraction of a label's sampled cells (after max_cells_per_label)
+        a new sub-cluster must contain to be kept; smaller ones are dropped
+        as noise. Never applied below an absolute floor of 10 cells,
+        regardless of how small min_frac * sampled cells comes out.
+    th_inner_logfold : float
+        Log-fold threshold for narrowing to marker-like genes before
+        clustering. Same meaning as in kmeans_define_subtypes.
+    max_genes : int
+        Gene narrowing before kmeans clustering only runs when X has more 
+        than this many genes, and keeps at most this many when it does.
+    max_cells_per_label : int
+        Cap on how many of a label's cells are used for clustering; labels
+        larger than this are randomly subsampled. Cells left out are not
+        assigned a subtype.
+    name_sep : str
+        Separator used to build new subtype names, e.g.
+        f"{old_label}{name_sep}{i}".
+    random_state : int
+        Random seed for reproducibility.
+    verbose : bool
+        Print progress messages.
+
+    Returns
+    -------
+    pd.DataFrame
+        obs[level_keys] with an additional column, level_keys[-1] +
+        "_kmeans", holding the refined labels.
+
+    Warns
+    -----
+    UserWarning
+        If any candidate sub-cluster was dropped as noise, or if every
+        candidate sub-cluster of a label was dropped (a single fallback
+        subtype is assigned instead).
+    """
+    np.random.seed(random_state)
+
+    coarsest_key = level_keys[0]
+    finest_key = level_keys[-1]
+    n_genes = X.shape[1]
+
+    coarsest_values = obs[coarsest_key].values
+    finest_values = obs[finest_key].values
+    major_types = np.unique(coarsest_values)
+
+    major_centroids = None
+    major_ratios = None
+    if plan["budget"].gt(1).any() and n_genes > max_genes:
+        major_centroids, major_ratios = _capped_group_centroids(X, coarsest_values)
+
+    labels_out = np.full(X.shape[0], None, dtype=object)
+
+    for ct_pos, mt in enumerate(major_types):
+        group_plan = plan[plan[coarsest_key] == mt]
+
+        # if no subclustering required -> passthrough
+        if (group_plan["budget"] <= 1).all():
+            for _, row in group_plan.iterrows():
+                label = row[finest_key]
+                labels_out[finest_values == label] = f"{label}{name_sep}0"
+            continue
+
+        # Narrow down to marker-like genes once for the whole major type.
+        gene_indices = np.arange(n_genes)
+        if n_genes > max_genes:
+            gene_indices = _select_kmeans_genes(
+                ct_centroid=major_centroids[ct_pos],
+                major_centroids=major_centroids,
+                major_ratios=major_ratios,
+                ct_name=mt,
+                th_logfold=th_inner_logfold,
+                max_genes=max_genes,
+            )
+
+        # for each finest-level label, sub-cluster it into its budgeted number of subtypes
+        for _, row in group_plan.iterrows():
+            label = row[finest_key]
+            budget = row["budget"]
+            label_indices = np.where(finest_values == label)[0]
+
+            # Skip clustering for labels with budget 1, just rename them with the suffix.
+            if budget == 1:
+                labels_out[label_indices] = f"{label}{name_sep}0"
+                continue
+
+            # Bound clustering cost; cells left out simply get no subtype.
+            sampled_indices = label_indices
+            if len(label_indices) > max_cells_per_label:
+                sampled_indices = np.random.choice(label_indices, max_cells_per_label, replace=False)
+
+            X_label = X[sampled_indices]
+
+            if verbose:
+                print(f"  Clustering {len(sampled_indices)} '{label}' cells into "
+                      f"~{budget} subtypes (using {len(gene_indices)} genes)...")
+
+            sub_labels = _kmeans_subcluster(
+                X_ct=X_label,
+                gene_indices=gene_indices,
+                K=budget,
+                min_cells=max(min_frac * len(sampled_indices), 10),
+                random_state=random_state,
+            )
+
+            valid_mask = sub_labels >= 0
+            n_dropped_cells = int((~valid_mask).sum())
+
+            # Fall back to one subtype for the whole label (not just the
+            # sampled cells) if every candidate sub-cluster was too small
+            # to keep -- no clustering distinction survives to preserve,
+            # so including cells left out by max_cells_per_label only
+            # makes the resulting single centroid less noisy.
+            if valid_mask.sum() == 0:
+                labels_out[label_indices] = f"{label}{name_sep}0"
+                warnings.warn(
+                    f"All candidate subtypes of '{label}' were below "
+                    f"min_frac={min_frac} and dropped as noise; assigned a "
+                    f"single subtype '{label}{name_sep}0' instead.",
+                    UserWarning,
+                    stacklevel=find_stack_level(),
+                )
+                continue
+
+            # Name and assign each surviving sub-cluster; noise cells (-1)
+            # are skipped, leaving them None in labels_out.
+            unique_sub_labels = np.unique(sub_labels[valid_mask])
+            for i, sc_label in enumerate(unique_sub_labels):
+                cell_mask = sub_labels == sc_label
+                labels_out[sampled_indices[cell_mask]] = f"{label}{name_sep}{i}"
+
+            if n_dropped_cells > 0:
+                warnings.warn(
+                    f"Dropped {n_dropped_cells} cell(s) from '{label}' as "
+                    f"noise (subtype(s) below min_frac={min_frac} of its "
+                    f"{len(sampled_indices)} sampled cells).",
+                    UserWarning,
+                    stacklevel=find_stack_level(),
+                )
+
+    result = obs[level_keys].copy()
+    result[f"{finest_key}_kmeans"] = pd.Series(labels_out, index=obs.index, dtype=object)
+    return result
+
+
 def summarize_subtypes(X, labels: pd.DataFrame, verbose: bool = False) -> Dict:
     """
     Aggregate cells into per-subtype centroids from a subtype hierarchy.
