@@ -19,6 +19,7 @@ from dotpy.preprocessing import (
     kmeans_define_subtypes,
     plan_subtype_refinement,
     predefined_subtypes,
+    refine_predefined_subtypes,
     select_de_genes,
     setup_reference,
     setup_spatial,
@@ -861,6 +862,190 @@ class TestPredefinedSubtypes:
         predefined_subtypes(obs, ["major", "subtype"], verbose=False)
         out = capsys.readouterr().out
         assert out == ""
+
+
+class TestRefinePredefinedSubtypes:
+    def test_passthrough_when_nothing_flagged(self):
+        obs = _make_obs({"A": [50, 50], "B": [30, 30, 30]})
+        X = _make_expression(len(obs), 10, seed=0)
+        plan = pd.DataFrame({
+            "major": ["A", "A", "B", "B", "B"],
+            "subtype": ["A_0", "A_1", "B_0", "B_1", "B_2"],
+            "n_cells": [50, 50, 30, 30, 30],
+            "current_k": [2, 2, 3, 3, 3],
+            "expected_k": [2, 2, 3, 3, 3],
+            "budget": [1, 1, 1, 1, 1],
+        })
+        result = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan)
+        assert list(result.columns) == ["major", "subtype", "subtype_kmeans"]
+        assert list(result["subtype_kmeans"]) == [f"{s}_0" for s in obs["subtype"]]
+
+    def test_refinement_produces_budget_many_distinct_sublabels(self):
+        # 3 clearly-separable blocks so K-means should cleanly find 3
+        # clusters, none dropped as noise.
+        block1 = _make_expression(100, 20, seed=1)
+        block2 = _make_expression(100, 20, seed=2)
+        block2[:, :5] += 30
+        block3 = _make_expression(100, 20, seed=3)
+        block3[:, 5:10] += 30
+        X = np.vstack([block1, block2, block3])
+        obs = pd.DataFrame({"major": ["A"] * 300, "subtype": ["A_0"] * 300})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [300],
+            "current_k": [1], "expected_k": [3], "budget": [3],
+        })
+        result = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=0)
+        assert set(result["subtype_kmeans"]) == {"A_0_0", "A_0_1", "A_0_2"}
+
+    def test_gene_space_shared_across_labels_in_same_major_type(self, capsys):
+        # A has its own marker block (vs B) so real narrowing occurs, not
+        # the "0 others" fallback that would trivially return all genes.
+        X_a = _make_expression(200, 600, seed=4)
+        X_a[:, :50] += 20
+        X_b = _make_expression(200, 600, seed=5)
+        X = np.vstack([X_a, X_b])
+        obs = pd.DataFrame({
+            "major": ["A"] * 200 + ["B"] * 200,
+            "subtype": ["A_0"] * 100 + ["A_1"] * 100 + ["B_0"] * 200,
+        })
+        plan = pd.DataFrame({
+            "major": ["A", "A", "B"], "subtype": ["A_0", "A_1", "B_0"],
+            "n_cells": [100, 100, 200], "current_k": [2, 2, 1], "expected_k": [2, 2, 1],
+            "budget": [2, 2, 1],
+        })
+        refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=0, verbose=True, max_genes = 500)
+        out = capsys.readouterr().out
+        counts = re.findall(r"using (\d+) genes", out)
+        assert len(counts) == 2
+        assert counts[0] == counts[1]
+        assert counts[0] != "600"
+
+    def test_partial_noise_drop_leaves_dropped_cells_none(self):
+        # 5 cells with a clearly shifted profile among 295 background
+        # cells -- forced K=2 makes the shifted group its own cluster,
+        # which should then be dropped as noise.
+        background = _make_expression(295, 20, seed=12)
+        rare = _make_expression(5, 20, seed=13)
+        rare[:, :5] += 50
+        X = np.vstack([background, rare])
+        obs = pd.DataFrame({"major": ["A"] * 300, "subtype": ["A_0"] * 300})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [300],
+            "current_k": [1], "expected_k": [2], "budget": [2],
+        })
+        with pytest.warns(UserWarning, match=r"Dropped 5 cell"):
+            result = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.025, random_state=0)
+        assert result["subtype_kmeans"].iloc[:295].notna().all()
+        assert result["subtype_kmeans"].iloc[295:].isna().all()
+
+    def test_all_dropped_fallback_covers_cells_excluded_by_cap(self):
+        X = _make_expression(300, 20, seed=7)
+        obs = pd.DataFrame({"major": ["A"] * 300, "subtype": ["A_0"] * 300})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [300],
+            "current_k": [1], "expected_k": [5], "budget": [5],
+        })
+        with pytest.warns(UserWarning, match=r"All candidate subtypes"):
+            result = refine_predefined_subtypes(
+                X, obs, ["major", "subtype"], plan,
+                min_frac=0.99, max_cells_per_label=100, random_state=0,
+            )
+        # All 300 cells get the fallback label, not just the 100 sampled.
+        assert result["subtype_kmeans"].notna().all()
+        assert set(result["subtype_kmeans"]) == {"A_0_0"}
+
+    def test_min_cells_floor_drops_clusters_below_ten(self):
+        # min_frac=0.001 makes the fraction-based threshold negligible
+        # (<1 cell); only the absolute floor of 10 should decide outcomes.
+        background = _make_expression(270, 20, seed=30)
+        group15 = _make_expression(15, 20, seed=31)
+        group15[:, :5] += 40
+        group5 = _make_expression(5, 20, seed=32)
+        group5[:, 5:10] += 40
+        X = np.vstack([background, group15, group5])
+        obs = pd.DataFrame({"major": ["A"] * 290, "subtype": ["A_0"] * 290})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [290],
+            "current_k": [1], "expected_k": [3], "budget": [3],
+        })
+        with pytest.warns(UserWarning, match=r"Dropped 5 cell"):
+            result = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.001, random_state=0)
+        assert result["subtype_kmeans"].iloc[270:285].notna().all()  # 15-cell group survives (>=10)
+        assert result["subtype_kmeans"].iloc[285:290].isna().all()  # 5-cell group dropped (<10)
+
+    def test_max_cells_per_label_caps_successful_clustering(self):
+        block_a = _make_expression(300, 20, seed=20)
+        block_b = _make_expression(300, 20, seed=21)
+        block_b[:, :5] += 30
+        X = np.vstack([block_a, block_b])
+        obs = pd.DataFrame({"major": ["A"] * 600, "subtype": ["A_0"] * 600})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [600],
+            "current_k": [1], "expected_k": [2], "budget": [2],
+        })
+        result = refine_predefined_subtypes(
+            X, obs, ["major", "subtype"], plan,
+            min_frac=0.0, max_cells_per_label=100, random_state=0,
+        )
+        assert result["subtype_kmeans"].notna().sum() == 100
+
+    def test_hierarchy_consistency_holds_for_mixed_flagged_and_unflagged(self):
+        obs_a = _make_obs({"A": [11284, 3141]})  # under-clustered, gets refined
+        obs_a["major"] = "A"
+        obs_b = _make_obs({"B": [500] * 14})  # already well-resolved, untouched
+        obs_b["major"] = "B"
+        obs = pd.concat([obs_a, obs_b], ignore_index=True)
+        X = _make_expression(len(obs), 20, seed=40)
+        plan = plan_subtype_refinement(obs, ["major", "subtype"], warn=False, return_counts=True)
+        result = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=0)
+        assigned = result.dropna(subset=["subtype_kmeans"])
+        check_subtype_consistency(assigned, ["major", "subtype", "subtype_kmeans"])  # no raise
+
+    def test_gene_narrowing_skipped_when_n_genes_within_max_genes(self, capsys):
+        X = _make_expression(300, 20, seed=50)
+        obs = pd.DataFrame({"major": ["A"] * 300, "subtype": ["A_0"] * 300})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [300],
+            "current_k": [1], "expected_k": [2], "budget": [2],
+        })
+        refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=0, verbose=True, max_genes = 500)
+        out = capsys.readouterr().out
+        assert "using 20 genes" in out
+
+    def test_output_shape_and_index(self):
+        X = _make_expression(100, 10, seed=60)
+        obs = pd.DataFrame({"major": ["A"] * 50 + ["B"] * 50, "subtype": ["A_0"] * 50 + ["B_0"] * 50})
+        plan = pd.DataFrame({
+            "major": ["A", "B"], "subtype": ["A_0", "B_0"], "n_cells": [50, 50],
+            "current_k": [1, 1], "expected_k": [1, 1], "budget": [1, 1],
+        })
+        result = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan)
+        assert list(result.columns) == ["major", "subtype", "subtype_kmeans"]
+        assert result.shape[0] == 100
+        assert list(result.index) == list(obs.index)
+
+    def test_reproducible_with_fixed_random_state(self):
+        X = _make_expression(300, 20, seed=70)
+        obs = pd.DataFrame({"major": ["A"] * 300, "subtype": ["A_0"] * 300})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [300],
+            "current_k": [1], "expected_k": [3], "budget": [3],
+        })
+        r1 = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=5)
+        r2 = refine_predefined_subtypes(X, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=5)
+        assert (r1["subtype_kmeans"].fillna("NA") == r2["subtype_kmeans"].fillna("NA")).all()
+
+    def test_sparse_and_dense_input_agree(self):
+        X_dense = _make_expression(300, 20, seed=80)
+        X_sparse = csr_matrix(X_dense)
+        obs = pd.DataFrame({"major": ["A"] * 300, "subtype": ["A_0"] * 300})
+        plan = pd.DataFrame({
+            "major": ["A"], "subtype": ["A_0"], "n_cells": [300],
+            "current_k": [1], "expected_k": [2], "budget": [2],
+        })
+        r_dense = refine_predefined_subtypes(X_dense, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=0)
+        r_sparse = refine_predefined_subtypes(X_sparse, obs, ["major", "subtype"], plan, min_frac=0.0, random_state=0)
+        assert (r_dense["subtype_kmeans"].fillna("NA") == r_sparse["subtype_kmeans"].fillna("NA")).all()
 
 
 class TestSummarizeSubtypes:
