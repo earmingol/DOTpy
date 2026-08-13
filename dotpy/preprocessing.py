@@ -9,7 +9,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from typing import Callable, List, Optional, Dict, Union
+from typing import Callable, List, Optional, Dict, Tuple, Union
 from anndata import AnnData
 from scipy.sparse import issparse, csr_matrix, vstack
 from sklearn.cluster import KMeans, MiniBatchKMeans
@@ -225,6 +225,37 @@ def _huntington_hill_apportion(weights: Dict[str, int], budget: int) -> Dict[str
     return seats
 
 
+def _capped_group_centroids(X, group_labels: np.ndarray, cap: int = 1000) -> Tuple[np.ndarray, Dict]:
+    """Per-group centroid (subsample capped at `cap` cells) and true abundance ratio."""
+    groups = np.unique(group_labels)
+
+    candidate_indices = []
+    candidate_types = []
+    for g in groups:
+        g_idx = np.where(group_labels == g)[0]
+        if len(g_idx) > cap:
+            g_idx = np.random.choice(g_idx, cap, replace=False)
+        candidate_indices.extend(g_idx)
+        candidate_types.extend([g] * len(g_idx))
+    candidate_indices = np.array(candidate_indices)
+    candidate_types = np.array(candidate_types)
+
+    centroids_list = []
+    ratios = {}
+    for g in groups:
+        g_mask = candidate_types == g
+        if issparse(X):
+            centroid = np.asarray(X[candidate_indices[g_mask]].mean(axis=0)).flatten()
+        else:
+            centroid = X[candidate_indices[g_mask]].mean(axis=0)
+        centroids_list.append(centroid)
+        ratios[g] = int((group_labels == g).sum())
+    total = sum(ratios.values())
+    ratios = {k: v / total for k, v in ratios.items()}
+
+    return np.array(centroids_list), ratios
+
+
 def kmeans_define_subtypes(
     X,
     annotations: np.ndarray,
@@ -236,6 +267,7 @@ def kmeans_define_subtypes(
     verbose: bool = False,
     k_heuristic: Callable[[int], float] = _default_k_heuristic,
     max_cells_per_type: int = 10000,
+    max_genes: int = 500,
     annotations_key: str = "major",
     subtype_key: str = "subtype",
 ) -> pd.DataFrame:
@@ -273,6 +305,9 @@ def kmeans_define_subtypes(
         Cap on how many of a major type's cells are used for clustering;
         types larger than this are randomly subsampled. Cells left out are
         not assigned a subtype. Must be >= 1.
+    max_genes : int
+        Gene narrowing only runs when the input has more than this many
+        genes, and keeps at most this many when it does.
     annotations_key : str
         Column name for the input annotations in the returned DataFrame.
     subtype_key : str
@@ -318,33 +353,8 @@ def kmeans_define_subtypes(
     # to need narrowing down first.
     major_centroids = None
     major_ratios = None
-    if n_genes > 500:
-        # Subsample each major type to bound the cost of these centroids.
-        candidate_indices = []
-        candidate_types = []
-        for ct in major_types:
-            ct_idx = np.where(annotations == ct)[0]
-            if len(ct_idx) > 1000:
-                ct_idx = np.random.choice(ct_idx, 1000, replace=False)
-            candidate_indices.extend(ct_idx)
-            candidate_types.extend([ct] * len(ct_idx))
-        candidate_indices = np.array(candidate_indices)
-        candidate_types = np.array(candidate_types)
-
-        # One centroid + abundance ratio per major type, from the subsample.
-        major_centroids_list = []
-        major_ratios = {}
-        for ct in major_types:
-            ct_mask = candidate_types == ct
-            if issparse(X):
-                centroid = np.asarray(X[candidate_indices[ct_mask]].mean(axis=0)).flatten()
-            else:
-                centroid = X[candidate_indices[ct_mask]].mean(axis=0)
-            major_centroids_list.append(centroid)
-            major_ratios[ct] = int((annotations == ct).sum())
-        total = sum(major_ratios.values())
-        major_ratios = {k: v / total for k, v in major_ratios.items()}
-        major_centroids = np.array(major_centroids_list)
+    if n_genes > max_genes:
+        major_centroids, major_ratios = _capped_group_centroids(X, annotations)
 
     for ct_pos, ct in enumerate(major_types):
         ct_indices = np.where(annotations == ct)[0]
@@ -379,14 +389,14 @@ def kmeans_define_subtypes(
 
         # Narrow down to marker-like genes before clustering
         kmeans_genes = np.arange(n_genes)
-        if n_genes > 500:
+        if n_genes > max_genes:
             kmeans_genes = _select_kmeans_genes(
                 ct_centroid=major_centroids[ct_pos],
                 major_centroids=major_centroids,
                 major_ratios=major_ratios,
                 ct_name=ct,
                 th_logfold=th_inner_logfold,
-                max_genes=500,
+                max_genes=max_genes,
             )
 
         if verbose:

@@ -8,6 +8,7 @@ from anndata import AnnData
 from scipy.sparse import csr_matrix, issparse
 
 from dotpy.preprocessing import (
+    _capped_group_centroids,
     _de_scores_logfc_rank,
     _default_k_heuristic,
     _expected_k,
@@ -204,6 +205,75 @@ class TestHuntingtonHillApportion:
     def test_budget_below_group_count_raises(self):
         with pytest.raises(ValueError, match="budget"):
             _huntington_hill_apportion({"A": 10, "B": 10, "C": 10}, 2)
+
+
+class TestCappedGroupCentroids:
+    def test_centroid_is_mean_of_the_right_cells(self):
+        X = np.vstack([np.full((5, 3), 2.0), np.full((5, 3), 10.0)])
+        group_labels = np.array(["A"] * 5 + ["B"] * 5)
+        centroids, _ = _capped_group_centroids(X, group_labels)
+        # np.unique sorts groups alphabetically: A, B.
+        assert np.allclose(centroids[0], 2.0)
+        assert np.allclose(centroids[1], 10.0)
+
+    def test_ratios_reflect_true_relative_sizes(self):
+        # 3 groups so the ratio values actually matter -- with only 2,
+        # _select_kmeans_genes's own renormalization would collapse any
+        # ratio to 1.0, hiding a bug here entirely.
+        X = _make_expression(100, 5, seed=0)
+        group_labels = np.array(["A"] * 10 + ["B"] * 30 + ["C"] * 60)
+        _, ratios = _capped_group_centroids(X, group_labels)
+        assert ratios["A"] == pytest.approx(0.1)
+        assert ratios["B"] == pytest.approx(0.3)
+        assert ratios["C"] == pytest.approx(0.6)
+
+    def test_ratios_use_true_count_not_capped_sample_count(self):
+        # Both groups exceed cap=10, so both are subsampled down to the
+        # same size -- if ratios were derived from the sample instead of
+        # the true group size, they'd come out equal (10/10) instead of
+        # reflecting the true 50/100 split.
+        X = _make_expression(150, 5, seed=1)
+        group_labels = np.array(["A"] * 50 + ["B"] * 100)
+        _, ratios = _capped_group_centroids(X, group_labels, cap=10)
+        assert ratios["A"] == pytest.approx(50 / 150)
+        assert ratios["B"] == pytest.approx(100 / 150)
+
+    def test_cap_bounds_cells_used_for_centroid(self):
+        # Distinct, spread-out per-cell values so a partial-sample mean is
+        # essentially guaranteed to differ from the true full-population
+        # mean, for a fixed seed.
+        X = np.arange(2000 * 3, dtype=float).reshape(2000, 3)
+        group_labels = np.array(["A"] * 2000)
+
+        np.random.seed(0)
+        centroid_capped, _ = _capped_group_centroids(X, group_labels, cap=50)
+        np.random.seed(0)
+        centroid_full, _ = _capped_group_centroids(X, group_labels, cap=2000)  # == true size, no subsampling
+
+        assert not np.allclose(centroid_capped, centroid_full)
+
+    def test_reproducible_given_fixed_ambient_random_state(self):
+        X = _make_expression(200, 5, seed=2)
+        group_labels = np.array(["A"] * 150 + ["B"] * 50)
+
+        np.random.seed(0)
+        centroids_1, ratios_1 = _capped_group_centroids(X, group_labels, cap=20)
+        np.random.seed(0)
+        centroids_2, ratios_2 = _capped_group_centroids(X, group_labels, cap=20)
+
+        assert np.array_equal(centroids_1, centroids_2)
+        assert ratios_1 == ratios_2
+
+    def test_sparse_and_dense_input_agree(self):
+        X_dense = _make_expression(50, 5, seed=3)
+        X_sparse = csr_matrix(X_dense)
+        group_labels = np.array(["A"] * 25 + ["B"] * 25)
+
+        centroids_dense, ratios_dense = _capped_group_centroids(X_dense, group_labels)
+        centroids_sparse, ratios_sparse = _capped_group_centroids(X_sparse, group_labels)
+
+        assert np.allclose(centroids_dense, centroids_sparse)
+        assert ratios_dense == ratios_sparse
 
 
 class TestSelectKmeansGenes:
