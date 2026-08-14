@@ -455,7 +455,6 @@ def plan_subtype_refinement(
     subcluster_size: int = 10,
     min_frac: float = 0.025,
     k_heuristic: Callable[[int], float] = _default_k_heuristic,
-    warn: bool = True,
     return_counts: bool = False,
     verbose: bool = False,
 ) -> Optional[pd.DataFrame]:
@@ -481,10 +480,6 @@ def plan_subtype_refinement(
     k_heuristic : callable
         Same meaning as in kmeans_define_subtypes. Used to compute the
         expected label count per coarsest-level group.
-    warn : bool
-        Emit the over-/under-clustering and small-label warnings described
-        below. Set False to compute return_counts silently, e.g. when a
-        caller already warned about the same hierarchy moments earlier.
     return_counts : bool
         Compute and return the per-finest-label DataFrame described below.
         When False, returns None and skips that computation entirely.
@@ -496,10 +491,13 @@ def plan_subtype_refinement(
     -------
     pd.DataFrame or None
         None unless return_counts is True. One row per
-        existing finest-level label, with columns level_keys, 
+        existing finest-level label, with columns level_keys,
         n_cells (cells with that label),
+        major_type_fraction (n_cells as a fraction of its coarsest-level
+        group's total cells, the same quantity min_frac is compared
+        against),
         current_k (number of finest labels in corresponding coarsest-level group),
-        expected_k (number of labels expected in that coarsest-level group, 
+        expected_k (number of labels expected in that coarsest-level group,
         based on k_heuristic and subcluster_size), and budget
         (its Huntington-Hill-apportioned sub-cluster count if its major
         type were refined, always >= 1, and equal to 1 throughout a
@@ -514,11 +512,14 @@ def plan_subtype_refinement(
     Warns
     -----
     UserWarning
-        For each coarsest-level group whose finest-level label count
-        differs from what kmeans_define_subtypes would produce by default
-        for that group's cell count (either direction), or whose
-        finest-level labels fall below min_frac of that group's cells.
-        Suppressed entirely when warn is False.
+        Once per call, for each direction, naming every coarsest-level
+        group whose finest-level label count differs from what
+        kmeans_define_subtypes would produce by default for that group's
+        cell count (over-clustered and under-clustered reported
+        separately). Once per call for coarsest-level groups with any
+        finest-level label below min_frac of that group's cells, listing
+        each affected group as undersized-label-count/total-label-count
+        (see major_type_fraction, or return_counts, for which labels).
     """
     if subcluster_size < 1:
         raise ValueError(f"subcluster_size must be >= 1, got {subcluster_size}.")
@@ -529,6 +530,9 @@ def plan_subtype_refinement(
     finest_key = level_keys[-1]
 
     row_blocks = []
+    under = []
+    over = []
+    small_summary = []
     for coarse_val, group in obs.groupby(coarsest_key, observed=True):
         n_cells = len(group)
         expected_k = _expected_k(n_cells, subcluster_size, k_heuristic)
@@ -536,35 +540,14 @@ def plan_subtype_refinement(
         sizes = group.groupby(finest_key, observed=True).size()
         n_labels = len(sizes)
 
-        if warn and n_labels > expected_k:
-            warnings.warn(
-                f"'{coarsest_key}'='{coarse_val}' has {n_labels} distinct "
-                f"'{finest_key}' labels, more than the ~{expected_k} "
-                f"kmeans_define_subtypes would produce by default for "
-                f"{n_cells} cells.",
-                UserWarning,
-                stacklevel=find_stack_level(),
-            )
-
-        if warn and n_labels < expected_k:
-            warnings.warn(
-                f"'{coarsest_key}'='{coarse_val}' has {n_labels} distinct "
-                f"'{finest_key}' labels, fewer than the ~{expected_k} "
-                f"kmeans_define_subtypes would produce by default for "
-                f"{n_cells} cells.",
-                UserWarning,
-                stacklevel=find_stack_level(),
-            )
+        if n_labels > expected_k:
+            over.append(coarse_val)
+        if n_labels < expected_k:
+            under.append(coarse_val)
 
         small = sizes[sizes < min_frac * n_cells]
-        if warn and len(small) > 0:
-            warnings.warn(
-                f"'{coarsest_key}'='{coarse_val}' has {len(small)} "
-                f"'{finest_key}' label(s) below min_frac={min_frac} of "
-                f"its {n_cells} cells: {small.index.tolist()}.",
-                UserWarning,
-                stacklevel=find_stack_level(),
-            )
+        if len(small) > 0:
+            small_summary.append(f"{coarse_val}: {len(small)}/{n_labels}")
 
         if verbose:
             print(
@@ -578,10 +561,36 @@ def plan_subtype_refinement(
             budget_map = _huntington_hill_apportion(sizes.to_dict(), max(expected_k, n_labels))
             block = group[level_keys].drop_duplicates(subset=finest_key).reset_index(drop=True)
             block["n_cells"] = block[finest_key].map(sizes)
+            block["major_type_fraction"] = block["n_cells"] / n_cells
             block["current_k"] = n_labels
             block["expected_k"] = expected_k
             block["budget"] = block[finest_key].map(budget_map)
             row_blocks.append(block)
+
+    if under:
+        warnings.warn(
+            f"{len(under)} '{coarsest_key}' group(s) have fewer "
+            f"'{finest_key}' labels than subcluster_size/k_heuristic would "
+            f"produce by default: {under}.",
+            UserWarning,
+            stacklevel=find_stack_level(),
+        )
+    if over:
+        warnings.warn(
+            f"{len(over)} '{coarsest_key}' group(s) have more "
+            f"'{finest_key}' labels than subcluster_size/k_heuristic would "
+            f"produce by default: {over}.",
+            UserWarning,
+            stacklevel=find_stack_level(),
+        )
+    if small_summary:
+        warnings.warn(
+            f"{len(small_summary)} '{coarsest_key}' group(s) have "
+            f"'{finest_key}' labels below min_frac={min_frac}:\n  " +
+            "\n  ".join(small_summary),
+            UserWarning,
+            stacklevel=find_stack_level(),
+        )
 
     if return_counts:
         return pd.concat(row_blocks, ignore_index=True)
@@ -638,17 +647,19 @@ def predefined_subtypes(
     Warns
     -----
     UserWarning
-        For each coarsest-level group whose finest-level label count
-        exceeds what kmeans_define_subtypes would produce by default for
-        that group's cell count, or whose finest-level labels fall below
-        min_frac of that group's cells.
+        Once, naming every coarsest-level group whose finest-level label
+        count exceeds what kmeans_define_subtypes would produce by
+        default for that group's cell count (and separately, once, for
+        groups with fewer labels than that). Once more for coarsest-level
+        groups with any finest-level label below min_frac of that group's
+        cells, listing each affected group's undersized-label-count out
+        of its total label count.
     """
     plan_subtype_refinement(
         obs, level_keys,
         subcluster_size=subcluster_size,
         min_frac=min_frac,
         k_heuristic=k_heuristic,
-        warn=True,
         return_counts=False,
         verbose=verbose,
     )
@@ -1152,12 +1163,14 @@ def setup_reference(
     max_input_genes: int = 5000,
     th_inner_logfold: float = 0.75,
     min_frac: float = 0.025,
+    refine_undersized: bool = False,
     random_state: int = 42,
     warn_mt: bool = True,
     check_counts: bool = True,
     check_nonnegative: bool = True,
     kws_kmeans: Optional[Dict] = None,
     kws_predefined: Optional[Dict] = None,
+    kws_refine: Optional[Dict] = None,
     kws_de_genes: Optional[Dict] = None,
     verbose: bool = False,
 ) -> AnnData:
@@ -1197,6 +1210,11 @@ def setup_reference(
         Minimum fraction of a cell type's cells a subtype must contain;
         smaller ones are dropped as noise on the k-means path, or flagged
         (never dropped) on the predefined path. 0 disables k-means dropping.
+    refine_undersized : bool
+        Predefined path only. If True, major types whose finest-level
+        label count falls short of subcluster_size/k_heuristic's expected
+        count are further sub-clustered with k-means, using budgets from
+        plan_subtype_refinement.
     random_state : int
         Random seed for reproducibility (k-means path only).
     warn_mt : bool
@@ -1220,8 +1238,18 @@ def setup_reference(
         (e.g. k_heuristic, max_cells_per_type, name_sep); see its
         docstring. Only used on the k-means path.
     kws_predefined : dict, optional
-        Extra keyword arguments forwarded to predefined_subtypes() (e.g.
-        k_heuristic); see its docstring. Only used on the predefined path.
+        Extra keyword arguments forwarded to plan_subtype_refinement()
+        (e.g. k_heuristic); see its docstring. Only used on the predefined
+        path.
+    kws_refine : dict, optional
+        Extra keyword arguments forwarded to refine_predefined_subtypes()
+        (e.g. min_frac, max_genes, max_cells_per_label, name_sep); see its
+        docstring. Only used when refine_undersized is True. Its
+        max_cells_per_label is analogous to kmeans_define_subtypes's
+        max_cells_per_type, but scoped to each existing finest-level label
+        rather than each major type. min_frac is set to 0.04 by default,
+        and requires at least 10 cells per resulting candidate sub-cluster,
+        which is stricter than the default 0.025 min_frac on the k-means.
     kws_de_genes : dict, optional
         Extra keyword arguments forwarded to select_de_genes() (e.g.
         method, return_scores); see its docstring. Used on both paths.
@@ -1238,6 +1266,14 @@ def setup_reference(
         uns['level_keys'] holds obs's hierarchy column names in the same
         coarsest-to-finest order (an explicit record of the order, since
         obs itself may later gain unrelated columns from other tools).
+        On the predefined path (cell_type_key has 2+ entries),
+        uns['subtype_plan'] holds plan_subtype_refinement's per-label
+        DataFrame. When refine_undersized is also True, it additionally
+        has an n_subtypes_made column recording how many sub-clusters
+        each existing label actually produced (as opposed to budget, its
+        target before clustering was attempted) -- absent when
+        refine_undersized is False, since nothing was actually
+        clustered. Not present on the k-means path.
     """
     if verbose:
         print("=" * 60)
@@ -1247,6 +1283,7 @@ def setup_reference(
 
     kws_kmeans = kws_kmeans or {}
     kws_predefined = kws_predefined or {}
+    kws_refine = kws_refine or {}
     kws_de_genes = kws_de_genes or {}
 
     keys = [cell_type_key] if isinstance(cell_type_key, str) else list(cell_type_key)
@@ -1267,6 +1304,7 @@ def setup_reference(
     if verbose:
         print("\nDefining subtypes...")
 
+    plan = None
     if len(keys) == 1:
         annotations = adata.obs[coarsest_key].values.astype(str)
         labels = kmeans_define_subtypes(
@@ -1280,13 +1318,32 @@ def setup_reference(
             **kws_kmeans,
         )
     else:
-        labels = predefined_subtypes(
+        plan = plan_subtype_refinement(
             adata.obs, keys,
             subcluster_size=subcluster_size,
             min_frac=min_frac,
+            return_counts=True,
             verbose=verbose,
             **kws_predefined,
         )
+        if refine_undersized:
+            labels = refine_predefined_subtypes(
+                X, adata.obs[keys].copy(), keys, plan,
+                th_inner_logfold=th_inner_logfold,
+                random_state=random_state,
+                verbose=verbose,
+                **kws_refine,
+            )
+            finest_key = keys[-1]
+            n_subtypes_made = labels.groupby(finest_key)[f"{finest_key}_kmeans"].nunique()
+            plan["n_subtypes_made"] = plan[finest_key].map(n_subtypes_made)
+
+            if verbose:
+                n_before, n_after = len(plan), int(plan["n_subtypes_made"].sum())
+                print(f"\nAdded {n_after - n_before} subclusters to finest cell "
+                      f"type levels ({n_before} -> {n_after}).")
+        else:
+            labels = adata.obs[keys].copy()
 
     if verbose:
         print("\nSummarizing subtypes into centroids...")
@@ -1313,6 +1370,8 @@ def setup_reference(
         ref_adata.uns['de_scores'] = de_scores
     ref_adata.uns['ratios'] = summary['ratios']
     ref_adata.uns['level_keys'] = list(obs.columns)
+    if plan is not None:
+        ref_adata.uns['subtype_plan'] = plan
 
     if verbose:
         print(f"\n{'=' * 60}")
