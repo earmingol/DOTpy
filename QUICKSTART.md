@@ -77,6 +77,14 @@ from dotpy import setup_reference, setup_spatial, DOT, plot_spatial_weights
 ref_adata = sc.read_h5ad('your_reference.h5ad')
 spatial_adata = sc.read_h5ad('your_spatial.h5ad')
 
+# setup_reference() expects pre-filtered (positive) raw counts
+# QC, MT/HLA/RPL removal, and HVG selection are standard scanpy steps left to you.
+sc.pp.filter_cells(ref_adata, min_counts=1)
+sc.pp.filter_genes(ref_adata, min_cells=1)
+sc.pp.highly_variable_genes(adata, batch_key='sample')
+
+adata = adata[:, adata.var['highly_variable_intersection']]
+
 # 2. Process data
 print("Processing reference...")
 ref_processed = setup_reference(
@@ -102,17 +110,15 @@ print(f"Running on: {device}")
 dot = DOT(
     spatial_processed, 
     ref_processed,
+    mode='highres',  # For Xenium, MERFISH, CosMx, etc.
+    # mode='lowres', max_size=20,  # OR for Visium, ST, etc.
     batch_size=500,  # Adjust based on GPU memory
     device=device
 )
 
 # 4. Run deconvolution
 print("Running DOT...")
-# For high-resolution data (Xenium, MERFISH, CosMx)
-dot.fit(mode='highres', iterations=100, verbose=True)
-
-# OR for low-resolution data (Visium, ST)
-# dot.fit(mode='lowres', max_spot_size=20, iterations=100, verbose=True)
+dot.fit(iterations=100, verbose=True)
 
 # 5. Get results
 weights = dot.get_weights(normalize=True)
@@ -132,8 +138,8 @@ plot_spatial_weights(
 
 # 7. Save results
 spatial_adata.obsm['dot_weights'] = weights
-for i, ct in enumerate(cell_types):
-    spatial_adata.obs[f'dot_{ct}'] = weights[:, i]
+for ct in cell_types:
+    spatial_adata.obs[f'dot_{ct}'] = weights[ct]
 
 spatial_adata.write('spatial_deconvolved.h5ad')
 print("Results saved!")
@@ -143,17 +149,26 @@ print("Results saved!")
 
 ### Reference Processing
 
+`setup_reference()` only does sub-clustering + DE gene selection -- it expects
+`adata` to already be QC-filtered (no empty cells/genes) with raw (positive) counts in
+`.X`. It validates this instead of fixing it for you: it raises on empty
+cells/genes, negative values, or non-integer counts (unless `check_counts=False`,
+e.g. for background-corrected data), and on more than `max_input_genes` genes.
+MT-/HLA-/RPL-prefixed genes are never removed automatically -- if present,
+you'll get a warning with per-prefix counts (silence with `warn_mt=False`).
+
 ```python
 ref_processed = setup_reference(
     adata,
     cell_type_key='cell_type',  # Column with cell type labels
     subcluster_size=10,         # Max subclusters per cell type (higher = more granular)
-    max_genes=5000,             # Number of genes to use (higher = more info, slower)
-    remove_mt=True,             # Remove mitochondrial genes
+    max_genes=5000,             # Genes to keep in the final DE panel
+    max_input_genes=5000,       # Genes adata is allowed to have on input (independent of max_genes)
     th_inner_logfold=0.75,      # Log-fold threshold for gene selection in subclustering
     random_state=42,            # Random seed for reproducibility
-    verbose=True,               # Print progress
-    copy=True                   # Copy adata before processing
+    warn_mt=True,               # Warn (don't remove) if MT/HLA/RPL genes are present
+    check_counts=True,          # Verify adata.X looks like raw counts
+    verbose=True                # Print progress
 )
 ```
 
@@ -161,6 +176,10 @@ ref_processed = setup_reference(
 - Increase `subcluster_size` for more heterogeneous cell types
 - Increase `max_genes` if you have many similar cell types
 - Adjust `th_inner_logfold` to control gene selection stringency
+- Raise `max_input_genes` if your reference has more genes than the default
+  5000 and you'd rather not (re-)run your own HVG selection first
+- Set `check_counts=False` if your counts aren't strictly integer (e.g.
+  ambient-RNA/background-corrected data)
 
 ### Spatial Processing
 
@@ -171,7 +190,7 @@ spatial_processed = setup_spatial(
     th_spatial=0.84,             # Similarity threshold for spatial neighbors
     th_gene_low=0.01,            # Min expression frequency
     th_gene_high=0.99,           # Max expression frequency
-    remove_mt=True,              # Remove mitochondrial genes
+    warn_mt=True,                # Warn if MT/HLA/RPL genes are present
     radius='auto',               # Spatial neighborhood radius
     verbose=True,
     copy=True
@@ -206,11 +225,17 @@ dot = DOT(
 
 ### DOT Fitting
 
+`mode`, `ratios_weight`, and `max_size` are configured when constructing `DOT`
+(see above), not at `fit()` time:
+
 ```python
 # High-resolution (subcellular)
+dot = DOT(
+    spatial_processed, ref_processed,
+    mode='highres',               # For Xenium, MERFISH, CosMx, etc.
+    ratios_weight=0.0,            # Weight for matching reference abundances (0-1)
+)
 dot.fit(
-    mode='highres',              # For Xenium, MERFISH, CosMx, etc.
-    ratios_weight=0.0,           # Weight for matching reference abundances (0-1)
     iterations=100,              # Number of optimization iterations
     gap_threshold=0.01,          # Convergence threshold
     use_mixed_precision=False,   # Use float16 on GPU (saves memory)
@@ -221,10 +246,13 @@ dot.fit(
 )
 
 # Low-resolution (spot-based)
+dot = DOT(
+    spatial_processed, ref_processed,
+    mode='lowres',                # For Visium, ST, etc.
+    ratios_weight=0.3,            # Higher weight to match reference proportions
+    max_size=20,                  # Max cells per spot
+)
 dot.fit(
-    mode='lowres',               # For Visium, ST, etc.
-    ratios_weight=0.3,           # Higher weight to match reference proportions
-    max_spot_size=20,            # Max cells per spot
     iterations=100,
     gap_threshold=0.01,
     verbose=True
@@ -260,7 +288,7 @@ spatial_adata.var_names = spatial_adata.var_names.str.upper()
 dot = DOT(spatial_processed, ref_processed, batch_size=100)
 
 # Option 2: Use mixed precision
-dot.fit(mode='highres', use_mixed_precision=True)
+dot.fit(use_mixed_precision=True)
 
 # Option 3: Reduce genes
 ref_processed = setup_reference(
@@ -354,7 +382,6 @@ if torch.cuda.is_available():
 ```python
 # Save checkpoints during long runs
 dot.fit(
-    mode='highres',
     iterations=200,
     checkpoint_dir='./checkpoints',
     checkpoint_freq=20,  # Save every 20 iterations
@@ -363,7 +390,6 @@ dot.fit(
 
 # Resume from checkpoint
 dot.fit(
-    mode='highres',
     iterations=300,  # Continue to 300 total
     resume_from='./checkpoints/checkpoint_iter_200.pkl',
     verbose=True

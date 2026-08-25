@@ -5,14 +5,15 @@ Functions for plotting cell type abundances on spatial tissue.
 """
 
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 
 def plot_spatial_weights(
     coords: np.ndarray,
-    weights: np.ndarray,
+    weights: Union[np.ndarray, pd.DataFrame],
     cell_types: Optional[list] = None,
     normalize: bool = True,
     ncols: int = 4,
@@ -28,6 +29,7 @@ def plot_spatial_weights(
     dpi: int = 150
 ) -> plt.Figure:
     """Plot spatial distribution of cell type weights."""
+    weights = np.asarray(weights)
     if normalize:
         row_sums = weights.sum(axis=1, keepdims=True)
         row_sums[row_sums == 0] = 1
@@ -86,7 +88,7 @@ def plot_spatial_weights(
 
 
 def plot_cell_type_proportions(
-    weights: np.ndarray,
+    weights: Union[np.ndarray, pd.DataFrame],
     cell_types: Optional[list] = None,
     figsize: Tuple[float, float] = (10, 6),
     colors: Optional[list] = None,
@@ -94,6 +96,7 @@ def plot_cell_type_proportions(
     dpi: int = 150
 ) -> plt.Figure:
     """Plot overall cell type proportions across all spots."""
+    weights = np.asarray(weights)
     n_ct = weights.shape[1]
     if cell_types is None:
         cell_types = [f"CT{i+1}" for i in range(n_ct)]
