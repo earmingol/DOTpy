@@ -560,11 +560,11 @@ def plan_subtype_refinement(
         if return_counts:
             budget_map = _huntington_hill_apportion(sizes.to_dict(), max(expected_k, n_labels))
             block = group[level_keys].drop_duplicates(subset=finest_key).reset_index(drop=True)
-            block["n_cells"] = block[finest_key].map(sizes)
+            block["n_cells"] = block[finest_key].map(sizes).astype(int)
             block["major_type_fraction"] = block["n_cells"] / n_cells
             block["current_k"] = n_labels
             block["expected_k"] = expected_k
-            block["budget"] = block[finest_key].map(budget_map)
+            block["budget"] = block[finest_key].map(budget_map).astype(int)
             row_blocks.append(block)
 
     if under:
@@ -754,6 +754,8 @@ def refine_predefined_subtypes(
     major_ratios = None
     if plan["budget"].gt(1).any() and n_genes > max_genes:
         major_centroids, major_ratios = _capped_group_centroids(X, coarsest_values)
+        if verbose:
+            print(f"Preparing to refine {plan['budget'].gt(1).sum()} '{finest_key}' labels ")
 
     labels_out = np.full(X.shape[0], None, dtype=object)
 
@@ -1336,7 +1338,7 @@ def setup_reference(
             )
             finest_key = keys[-1]
             n_subtypes_made = labels.groupby(finest_key)[f"{finest_key}_kmeans"].nunique()
-            plan["n_subtypes_made"] = plan[finest_key].map(n_subtypes_made)
+            plan["n_subtypes_made"] = plan[finest_key].map(n_subtypes_made).astype(int)
 
             if verbose:
                 n_before, n_after = len(plan), int(plan["n_subtypes_made"].sum())

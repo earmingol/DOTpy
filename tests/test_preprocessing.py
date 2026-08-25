@@ -659,6 +659,22 @@ class TestPlanSubtypeRefinement:
         assert plan.loc["A_0", "major_type_fraction"] == pytest.approx(0.25)
         assert plan.loc["A_1", "major_type_fraction"] == pytest.approx(0.75)
 
+    def test_budget_and_n_cells_are_int_with_categorical_labels(self):
+        # AnnData obs columns are categorical by default. pandas' Series.map()
+        # silently returns float/category dtype (not int) on a categorical
+        # Series even when every value matches a dict key -- a real bug this
+        # pins, since a float budget crashes sklearn's KMeans(n_clusters=...).
+        obs = _make_obs({"A": [400, 100]})
+        obs["major"] = obs["major"].astype("category")
+        obs["subtype"] = obs["subtype"].astype("category")
+        with pytest.warns(UserWarning, match=r"fewer '.*' labels"):
+            plan = plan_subtype_refinement(
+                obs, ["major", "subtype"], k_heuristic=lambda n: 5, subcluster_size=10,
+                min_frac=0.0, return_counts=True,
+            )
+        assert plan["n_cells"].dtype == np.int64
+        assert plan["budget"].dtype == np.int64
+
     def test_only_finest_level_checked_against_coarsest(self):
         obs = pd.DataFrame({
             "major": ["T"] * 1000,
@@ -1892,6 +1908,28 @@ class TestSetupReference:
             )
         out = capsys.readouterr().out
         assert re.search(r"Added \d+ subclusters to finest cell type levels", out)
+
+    def test_refine_undersized_verbose_with_categorical_obs_does_not_crash(self, capsys):
+        # Same categorical-dtype pitfall as
+        # test_budget_and_n_cells_are_int_with_categorical_labels, but for
+        # n_subtypes_made: with verbose=True this used to crash with
+        # "'Categorical' with dtype category does not support operation
+        # 'sum'" on real AnnData input, since obs columns are categorical
+        # by default there (unlike this suite's plain-string test helpers).
+        obs = pd.DataFrame({"major": ["A"] * 300, "subtype": ["A_0"] * 300})
+        obs["major"] = obs["major"].astype("category")
+        obs["subtype"] = obs["subtype"].astype("category")
+        adata = _make_ref_adata(obs, n_genes=20, seed=26)
+        with pytest.warns(UserWarning, match=r"fewer '.*' labels"):
+            result = setup_reference(
+                adata, cell_type_key=["major", "subtype"], max_input_genes=100, random_state=0, verbose=True,
+                refine_undersized=True,
+                kws_predefined={"k_heuristic": lambda n: 2},
+                kws_refine={"min_frac": 0.0},
+            )
+        out = capsys.readouterr().out
+        assert re.search(r"Added \d+ subclusters to finest cell type levels", out)
+        assert result.uns["subtype_plan"]["n_subtypes_made"].dtype == np.int64
 
     def test_refine_undersized_ignored_on_kmeans_only_path(self):
         obs = pd.DataFrame({"cell_type": ["T0"] * 50 + ["T1"] * 50})
